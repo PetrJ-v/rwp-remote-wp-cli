@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""rwp — run WP-CLI on WordPress sites that have no SSH, through a temporary
+signed HTTPS agent uploaded by FTP.
+
+  rwp site add                        step-by-step questions (or pass any of the options:
+                                      NAME --url --transport sftp|ftps|ftp|manual|local
+                                      --ftp-host --ftp-user --ftp-port --remote-dir
+                                      --ssh-key --local-dir --http-user --insecure)
+  rwp site list | show NAME | rm NAME
+  rwp NAME probe                      check the host: proc_open, wp on PATH, PHP CLI
+  rwp NAME [--write] [--runner R] -- <wp-cli args>
+                                      one-shot: upload agent, run, delete agent
+  rwp NAME up [--write] [--ttl MIN]   keep an agent up for several commands
+  rwp NAME down                       delete it (destroy request + FTP delete)
+  rwp NAME status
+  rwp NAME cleanup                    finished with the site: remove the cached wp-cli.phar
+                                      and all rwp temp files from the server, and the agent
+
+Read-only by default; --write allows commands that change the site.
+Config and sessions: ~/.config/rwp/. Passwords: macOS Keychain (service "rwp").
+"""
+
+import ftplib
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+VERSION = "0.1.0"
+HOME = Path(os.environ.get("RWP_CONFIG", Path.home() / ".config" / "rwp"))
+SITES = HOME / "sites.json"
+SESSIONS = HOME / "sessions"
+LOGS = HOME / "log"
+OUTBOX = HOME / "outbox"
+TEMPLATE = Path(os.environ.get("RWP_TEMPLATE", Path(__file__).resolve().parent / "agent" / "rwp-agent.template.php"))
+DEFAULT_TTL = 15  # minutes
+
+
+class RwpError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- storage
+
+def _ensure_dirs():
+    for d in (HOME, SESSIONS, LOGS, OUTBOX):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+def _write_private(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def load_sites():
+    return json.loads(SITES.read_text()) if SITES.exists() else {}
+
+
+def save_sites(sites):
+    _ensure_dirs()
+    _write_private(SITES, json.dumps(sites, indent=2) + "\n")
+
+
+def get_site(name):
+    sites = load_sites()
+    if name not in sites:
+        raise RwpError(f"Unknown site '{name}'. Add it: rwp site add {name} --url ... (see: rwp site list)")
+    return sites[name]
+
+
+def secret_get(account):
+    if sys.platform == "darwin":
+        r = subprocess.run(["security", "find-generic-password", "-s", "rwp", "-a", account, "-w"],
+                           capture_output=True, text=True)
+        return r.stdout.rstrip("\n") if r.returncode == 0 else None
+    f = HOME / "secrets.json"
+    return json.loads(f.read_text()).get(account) if f.exists() else None
+
+
+def secret_set(account, value):
+    if sys.platform == "darwin":
+        subprocess.run(["security", "add-generic-password", "-U", "-s", "rwp", "-a", account, "-w", value],
+                       check=True, capture_output=True)
+        return
+    f = HOME / "secrets.json"
+    data = json.loads(f.read_text()) if f.exists() else {}
+    data[account] = value
+    _write_private(f, json.dumps(data))
+
+
+def secret_del(account):
+    if sys.platform == "darwin":
+        subprocess.run(["security", "delete-generic-password", "-s", "rwp", "-a", account], capture_output=True)
+
+
+def log(site_name, line):
+    _ensure_dirs()
+    with open(LOGS / f"{site_name}.log", "a") as fh:
+        fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+
+
+# --------------------------------------------------------------------------- transports
+
+def _ftp(site):
+    pw = secret_get(f"{site['name']}:ftp")
+    if pw is None:
+        raise RwpError(f"No FTP password stored for {site['name']}. Run: rwp site add {site['name']} ... again")
+    cls = ftplib.FTP_TLS if site["transport"] == "ftps" else ftplib.FTP
+    ftp = cls()
+    ftp.connect(site["ftp_host"], int(site.get("ftp_port") or 21), timeout=60)
+    ftp.login(site["ftp_user"], pw)
+    if site["transport"] == "ftps":
+        ftp.prot_p()
+    if site.get("remote_dir"):
+        ftp.cwd(site["remote_dir"])
+    return ftp
+
+
+def _sftp(site, commands, timeout=120):
+    """Runs commands in OpenSSH sftp, in the site's remote dir. Auth order: the site's key
+    file, then ssh-agent/default keys, then the stored password (fed via SSH_ASKPASS,
+    so it never appears in argv). Returns (ok, stdout, stderr)."""
+    if not shutil.which("sftp"):
+        raise RwpError("sftp command not found")
+    cmd = ["sftp", "-q", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=30",
+           "-o", "NumberOfPasswordPrompts=1"]
+    if site.get("ftp_port"):
+        cmd += ["-P", str(site["ftp_port"])]
+    if site.get("ssh_key"):
+        cmd += ["-i", os.path.expanduser(site["ssh_key"]), "-o", "IdentitiesOnly=yes"]
+    cmd.append(f"{site['ftp_user']}@{site['ftp_host']}")
+    env = dict(os.environ)
+    askpass = None
+    pw = secret_get(f"{site['name']}:ftp")
+    if pw:
+        fd, askpass = tempfile.mkstemp(prefix="rwp-askpass-")
+        with os.fdopen(fd, "w") as fh:
+            fh.write('#!/bin/sh\nprintf "%s\\n" "$RWP_SFTP_PASS"\n')
+        os.chmod(askpass, 0o700)
+        env.update(SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", RWP_SFTP_PASS=pw,
+                   DISPLAY=env.get("DISPLAY", ":0"))
+    script = ""
+    if site.get("remote_dir"):
+        script += 'cd "%s"\n' % site["remote_dir"].replace('"', '\\"')
+    script += "\n".join(commands) + "\nbye\n"
+    try:
+        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=timeout,
+                           )
+    except subprocess.TimeoutExpired:
+        raise RwpError(f"sftp to {site['ftp_host']} timed out") from None
+    finally:
+        if askpass:
+            os.unlink(askpass)
+    return r.returncode == 0, r.stdout, r.stderr.strip()
+
+
+def _sftp_names(site, before=()):
+    """Runs optional commands, then lists the remote dir — all in one SFTP session."""
+    ok, out, err = _sftp(site, list(before) + ["ls -1a"])
+    lines = out.splitlines()
+    marks = [i for i, ln in enumerate(lines) if ln.startswith("sftp> ls -1a")]
+    if not marks:
+        raise RwpError(f"SFTP login/listing failed: {err or 'unknown error'}")
+    return [ln.strip().rsplit("/", 1)[-1] for ln in lines[marks[-1] + 1:]
+            if ln.strip() and not ln.startswith("sftp>")]
+
+
+def transport_list(site):
+    """File names in the remote dir — used to validate a new site (wp-load.php must be there)."""
+    t = site["transport"]
+    if t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            return [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+        finally:
+            ftp.quit()
+    if t == "sftp":
+        return _sftp_names(site)
+    if t == "local":
+        return os.listdir(site["local_dir"])
+    return None
+
+
+def transport_put(site, filename, content):
+    t = site["transport"]
+    if t == "sftp":
+        tmpdir = tempfile.mkdtemp(prefix="rwp-")
+        try:
+            src = os.path.join(tmpdir, filename)
+            fd = os.open(src, os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(content)
+            names = _sftp_names(site, before=[f'put "{src}" "{filename}"', f'chmod 644 "{filename}"'])
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        if filename not in names:
+            raise RwpError("SFTP upload failed (file not present after put)")
+    elif t in ("ftp", "ftps"):
+        import io
+        ftp = _ftp(site)
+        try:
+            ftp.storbinary(f"STOR {filename}", io.BytesIO(content.encode()))
+            try:
+                ftp.sendcmd(f"SITE CHMOD 644 {filename}")
+            except ftplib.Error:
+                pass
+        finally:
+            ftp.quit()
+    elif t == "local":
+        dest = Path(site["local_dir"]) / filename
+        dest.write_text(content)
+        os.chmod(dest, 0o644)
+    elif t == "manual":
+        d = OUTBOX / site["name"]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / filename).write_text(content)
+        print(f"Upload this file to the WordPress root of {site['url']}:\n  {d / filename}", file=sys.stderr)
+        input("Press Enter once it is uploaded… ")
+    else:
+        raise RwpError(f"Unknown transport {t}")
+
+
+def transport_delete(site, filename):
+    """Deletes the agent file (if still there) and verifies it in the same connection.
+    Returns True if it is STILL present, False if gone, None if unknown."""
+    t = site["transport"]
+    if t == "sftp":
+        return filename in _sftp_names(site, before=[f'-rm "{filename}"'])
+    if t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            try:
+                ftp.delete(filename)
+            except ftplib.error_perm:
+                pass  # already gone (the agent deleted itself)
+            try:
+                return filename in [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+            except ftplib.Error:
+                return None
+        finally:
+            ftp.quit()
+    if t == "local":
+        p = Path(site["local_dir"]) / filename
+        p.unlink(missing_ok=True)
+        return p.exists()
+    if t == "manual":
+        (OUTBOX / site["name"] / filename).unlink(missing_ok=True)
+    return None
+
+
+# --------------------------------------------------------------------------- agent protocol
+
+def _session_path(name):
+    return SESSIONS / f"{name}.json"
+
+
+def load_session(name):
+    p = _session_path(name)
+    if not p.exists():
+        return None
+    s = json.loads(p.read_text())
+    if s["expires"] <= time.time():
+        p.unlink()
+        return None
+    return s
+
+
+def call(site, sess, action, out=None, err=None, **extra):
+    """Signed POST to the agent. Streams O/E frames; returns (exit_code, json_frames)."""
+    body = json.dumps({"ts": int(time.time()), "nonce": secrets.token_hex(16), "action": action, **extra}).encode()
+    sig = hmac.new(bytes.fromhex(sess["key"]), body, hashlib.sha256).hexdigest()
+    headers = {"Content-Type": "application/json", "X-Rwp-Signature": sig, "User-Agent": f"rwp/{VERSION}"}
+    if site.get("http_user"):
+        import base64
+        pw = secret_get(f"{site['name']}:http") or ""
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{site['http_user']}:{pw}".encode()).decode()
+    req = urllib.request.Request(sess["url"], data=body, method="POST", headers=headers)
+    ctx = ssl._create_unverified_context() if site.get("insecure") else None
+    out = out or sys.stdout.buffer
+    err = err or sys.stderr.buffer
+    try:
+        resp = urllib.request.urlopen(req, context=ctx, timeout=900)
+    except urllib.error.HTTPError as e:
+        hint = ""
+        date = e.headers.get("Date")
+        if date:
+            skew = abs(parsedate_to_datetime(date).timestamp() - time.time())
+            if skew > 240:
+                hint = f" Server clock differs from yours by {int(skew)}s, which breaks request signing."
+        raise RwpError(f"Agent answered HTTP {e.code}. It may not be at {sess['url']}, or it expired"
+                       f" or was rejected.{hint}") from None
+    except urllib.error.URLError as e:
+        raise RwpError(f"Cannot reach {sess['url']}: {e.reason}") from None
+
+    code, jsons = None, []
+    with resp:
+        while True:
+            head = resp.readline()
+            if not head:
+                break
+            kind, length = head[:1], int(head[1:].strip() or 0)
+            data = b""
+            while len(data) < length:
+                chunk = resp.read(length - len(data))
+                if not chunk:
+                    raise RwpError("Connection closed mid-response (host timeout?)")
+                data += chunk
+            if kind == b"O":
+                out.write(data); out.flush()
+            elif kind == b"E":
+                err.write(data); err.flush()
+            elif kind == b"J":
+                jsons.append(json.loads(data))
+            elif kind == b"X":
+                code = int(data or 1)
+            else:
+                raise RwpError("Unexpected response — is this URL really the agent? First bytes: "
+                               + (head + data)[:80].decode(errors="replace"))
+    if code is None:
+        raise RwpError("Response ended without an exit code (the host may have killed the request).")
+    return code, jsons
+
+
+def up(site, write=False, ttl=DEFAULT_TTL, quiet=False):
+    _ensure_dirs()
+    if not TEMPLATE.exists():
+        raise RwpError(f"Agent template not found: {TEMPLATE}")
+    key = secrets.token_hex(32)
+    filename = f"rwp-{secrets.token_hex(6)}.php"
+    expires = int(time.time()) + ttl * 60
+    mode = "write" if write else "read"
+    php = TEMPLATE.read_text()
+    for ph, val in (("__RWP_KEY__", key), ("__RWP_EXPIRES__", str(expires)), ("__RWP_MODE__", mode)):
+        if php.count(ph) != 1:
+            raise RwpError(f"Template placeholder {ph} missing or duplicated")
+        php = php.replace(ph, val)
+    sess = {"site": site["name"], "file": filename, "url": site["url"].rstrip("/") + "/" + filename,
+            "key": key, "expires": expires, "mode": mode}
+    # Save the session before uploading, so `rwp NAME down` can always clean up.
+    _write_private(_session_path(site["name"]), json.dumps(sess))
+    if not quiet:
+        print(f"rwp: uploading agent ({mode}, {ttl} min) via {site['transport']}…", file=sys.stderr)
+    try:
+        transport_put(site, filename, php)
+        _, info = call(site, sess, "ping", out=open(os.devnull, "wb"))
+    except BaseException:
+        down(site, sess, quiet=True)
+        raise
+    log(site["name"], f"up {mode} {filename}")
+    return sess, (info[0] if info else {})
+
+
+def down(site, sess=None, quiet=False):
+    sess = sess or load_session(site["name"])
+    if not sess:
+        if not quiet:
+            print("rwp: no active agent", file=sys.stderr)
+        return
+    try:
+        call(site, sess, "destroy", out=open(os.devnull, "wb"), err=open(os.devnull, "wb"))
+    except RwpError:
+        pass
+    try:
+        still = transport_delete(site, sess["file"])
+    except Exception as e:  # FTP hiccup: the agent still expires on its own
+        still = None
+        print(f"rwp: FTP delete failed ({e}); the agent self-deletes at expiry", file=sys.stderr)
+    _session_path(site["name"]).unlink(missing_ok=True)
+    log(site["name"], f"down {sess['file']}" + (" STILL PRESENT" if still else ""))
+    if still:
+        print(f"rwp: WARNING {sess['file']} is still on the server — delete it by FTP", file=sys.stderr)
+    elif not quiet:
+        print("rwp: agent removed", file=sys.stderr)
+    if site["transport"] == "manual" and not quiet:
+        print(f"rwp: if the agent could not delete itself, remove {sess['file']} by FTP", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_site(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    sub, rest = argv[0], argv[1:]
+    sites = load_sites()
+    if sub == "list":
+        for n, s in sorted(sites.items()):
+            print(f"{n:<20} {s['transport']:<7} {s['url']}")
+        return 0
+    if sub == "show":
+        print(json.dumps(get_site(rest[0]), indent=2)); return 0
+    if sub == "rm":
+        name = rest[0]; get_site(name)
+        sites.pop(name); save_sites(sites)
+        secret_del(f"{name}:ftp"); secret_del(f"{name}:http")
+        print(f"removed {name}"); return 0
+    if sub != "add":
+        raise RwpError("Usage: rwp site add [NAME] [--url URL --transport ftp|ftps|sftp|local|manual …]")
+    return cmd_site_add(rest, sites)
+
+
+TRANSPORTS = ("sftp", "ftps", "ftp", "manual", "local")
+
+
+def _ask(label, default=None, required=True, choices=None, secret=False):
+    """Prompt on the terminal. Empty answer → default."""
+    if not sys.stdin.isatty():
+        if default is not None or not required:
+            return default
+        raise RwpError(f"Missing value for: {label} (pass it as an option, or run in a terminal)")
+    hint = f" [{default}]" if default not in (None, "") else ""
+    if choices:
+        hint = f" ({'/'.join(choices)})" + hint
+    while True:
+        val = getpass.getpass(f"{label}{hint}: ") if secret else input(f"{label}{hint}: ").strip()
+        if val == "" and default is not None:
+            return default
+        if val == "" and not required:
+            return ""
+        if val and (not choices or val in choices):
+            return val
+        print("  " + (f"choose one of: {', '.join(choices)}" if choices else "required"))
+
+
+def cmd_site_add(rest, sites):
+    """Every value can come from an option; anything missing is asked step by step.
+    Re-running for an existing site edits it (current values become the defaults)."""
+    from urllib.parse import urlparse
+    import re
+
+    name = rest[0] if rest and not rest[0].startswith("--") else None
+    opts = _parse_opts(rest[1:] if name else rest, {
+        "--url": 1, "--transport": 1, "--ftp-host": 1, "--ftp-user": 1, "--ftp-port": 1, "--remote-dir": 1,
+        "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0})
+    interactive = sys.stdin.isatty()
+    if interactive:
+        print("Adding a site for rwp. Press Enter to accept the value in [brackets].\n")
+
+    name = name or _ask("Short name for this site, used in commands (e.g. client-live)")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise RwpError("Name may contain only letters, digits, dot, dash and underscore")
+    old = sites.get(name, {})
+    if old and interactive:
+        print(f"'{name}' exists — editing it.\n")
+
+    url = opts.get("url") or _ask("Site URL — where WordPress lives (e.g. https://www.client.com)", old.get("url"))
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    # Local dev domains use self-signed certificates.
+    dev_tld = (urlparse(url).hostname or "").endswith((".local", ".test", ".localhost"))
+    site = {"name": name, "url": url.rstrip("/"),
+            "insecure": bool(opts.get("insecure", old.get("insecure", dev_tld)))}
+
+    if interactive and "transport" not in opts:
+        print("\nHow to upload the agent:\n"
+              "  sftp   — file transfer over SSH, port 22 (default — most of our hosts)\n"
+              "  ftps   — FTP with TLS encryption\n"
+              "  ftp    — plain FTP, password travels unencrypted\n"
+              "  manual — rwp writes the file, you upload it yourself\n"
+              "  local  — a WordPress folder on this Mac (testing)")
+    t = opts.get("transport") or _ask("Transport", old.get("transport", "sftp"), choices=TRANSPORTS)
+    if t not in TRANSPORTS:
+        raise RwpError("transport must be one of: " + ", ".join(TRANSPORTS))
+    site["transport"] = t
+
+    if t in ("ftp", "ftps", "sftp"):
+        host_default = old.get("ftp_host") or urlparse(site["url"]).hostname
+        site["ftp_host"] = opts.get("ftp_host") or _ask("Server host", host_default)
+        site["ftp_user"] = opts.get("ftp_user") or _ask("Username", old.get("ftp_user"))
+        port_default = old.get("ftp_port") or ("22" if t == "sftp" else "21")
+        port = str(opts.get("ftp_port") or _ask("Port", port_default))
+        if port != ("22" if t == "sftp" else "21"):
+            site["ftp_port"] = port
+        site["remote_dir"] = opts.get("remote_dir", None)
+        if site["remote_dir"] is None:
+            site["remote_dir"] = _ask("Folder with wp-config.php, as seen after login (empty = the login folder itself)",
+                                      old.get("remote_dir", ""), required=False)
+        if not site["remote_dir"]:
+            site.pop("remote_dir")
+
+        if t == "sftp":
+            key = opts.get("ssh_key")
+            if key is None:
+                key = _ask("SSH private key file (empty = use a password or ssh-agent)", old.get("ssh_key", ""),
+                           required=False)
+            if key:
+                if not Path(os.path.expanduser(key)).is_file():
+                    raise RwpError(f"Key file not found: {key}")
+                site["ssh_key"] = key
+
+        account = f"{name}:ftp"
+        have = secret_get(account) is not None
+        if t == "sftp" and site.get("ssh_key"):
+            if have:
+                secret_del(account)
+        else:
+            label = "Password" + (" (Enter = keep the stored one)" if have else "")
+            if t == "sftp" and not have:
+                label += " (Enter = none, use ssh-agent)"
+            pw = _ask(label, "" if (have or t == "sftp") else None, required=not (have or t == "sftp"), secret=True)
+            if pw:
+                secret_set(account, pw)
+    elif t == "local":
+        d = opts.get("local_dir") or _ask("Local WordPress folder", old.get("local_dir"))
+        if not (Path(d) / "wp-load.php").exists():
+            raise RwpError(f"{d} is not a WordPress root (no wp-load.php)")
+        site["local_dir"] = str(Path(d).resolve())
+
+    http_user = opts.get("http_user")
+    if http_user is None and interactive:
+        http_user = _ask("Is the site behind a browser password (basic auth)? Username, or Enter for no",
+                         old.get("http_user", ""), required=False)
+    if http_user:
+        site["http_user"] = http_user
+        have = secret_get(f"{name}:http") is not None
+        pw = _ask("Basic-auth password" + (" (Enter = keep)" if have else ""), "" if have else None,
+                  required=not have, secret=True)
+        if pw:
+            secret_set(f"{name}:http", pw)
+
+    sites[name] = site
+    save_sites(sites)
+    print(f"\nSaved '{name}'.")
+
+    if t in ("ftp", "ftps", "sftp", "local"):
+        print(f"Checking {t} access…", end=" ", flush=True)
+        try:
+            names = transport_list(site)
+        except Exception as e:
+            print(f"FAILED: {e}\nFix it with: rwp site add {name}")
+            return 1
+        if "wp-load.php" in names:
+            print("OK, logged in and found WordPress (wp-load.php).")
+        else:
+            print("logged in, but wp-load.php is NOT in that folder.\n  Folder contents: "
+                  + ", ".join(sorted(n for n in names if n not in (".", ".."))[:15])
+                  + f"\n  Set the right folder with: rwp site add {name}")
+            return 1
+    print(f"Next: rwp {name} probe")
+    return 0
+
+
+def _parse_opts(argv, spec):
+    opts, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        key, _, inline = a.partition("=")
+        if key not in spec:
+            raise RwpError(f"Unknown option {a}")
+        name = key[2:].replace("-", "_")
+        if spec[key]:
+            if inline:
+                opts[name] = inline
+            else:
+                i += 1
+                if i >= len(argv):
+                    raise RwpError(f"{key} needs a value")
+                opts[name] = argv[i]
+        else:
+            opts[name] = True
+        i += 1
+    return opts
+
+
+def cmd_target(name, argv):
+    site = get_site(name)
+    site["name"] = name
+    sub = argv[0] if argv and argv[0] in ("probe", "up", "down", "status", "cleanup") else None
+    if sub:
+        argv = argv[1:]
+    if "--" in argv:
+        i = argv.index("--")
+        own, wp_args = argv[:i], argv[i + 1:]
+    else:
+        # Without "--", leading rwp options are ours and everything after them goes to wp.
+        own, i = [], 0
+        while i < len(argv) and argv[i].split("=")[0] in ("--write", "--runner", "--ttl"):
+            takes_value = argv[i] in ("--runner", "--ttl")
+            own += argv[i:i + 1 + takes_value]
+            i += 1 + takes_value
+        wp_args = argv[i:]
+    opts = _parse_opts(own, {"--write": 0, "--runner": 1, "--ttl": 1})
+    runner = opts.get("runner", "auto")
+    ttl = int(opts.get("ttl", DEFAULT_TTL))
+    write = bool(opts.get("write"))
+
+    if sub == "status":
+        s = load_session(name)
+        print(f"{name}: " + (f"agent up ({s['mode']}), {int((s['expires'] - time.time()) / 60)} min left, {s['url']}"
+                             if s else "no agent"))
+        return 0
+    if sub == "down":
+        down(site); return 0
+    if sub == "cleanup":
+        return cleanup(site)
+    if sub == "up":
+        if load_session(name):
+            raise RwpError(f"An agent is already up. Run: rwp {name} down")
+        sess, _ = up(site, write, ttl)
+        _, info = call(site, sess, "probe", runner=runner)
+        _print_probe(info[0] if info else {})
+        print(f"rwp: agent up for {ttl} min. Run commands with: rwp {name} -- <args>; finish with: rwp {name} down",
+              file=sys.stderr)
+        return 0
+
+    sess = load_session(name)
+    oneshot = sess is None
+    if sess and write and sess["mode"] != "write":
+        raise RwpError(f"The running agent is read-only. Run: rwp {name} down && rwp {name} up --write")
+    try:
+        if oneshot:
+            sess, info = up(site, write, ttl)
+        if sub == "probe":
+            code, info = call(site, sess, "probe", runner=runner)
+            _print_probe(info[0] if info else {})
+            return code
+        if not wp_args:
+            raise RwpError("Nothing to run. Example: rwp NAME -- option get siteurl")
+        log(name, f"run {sess['mode']} wp " + " ".join(wp_args))
+        code, _ = call(site, sess, "wp", args=wp_args, runner=runner)
+        log(name, f"exit {code}")
+        return code
+    finally:
+        if oneshot and sess:
+            down(site, sess, quiet=True)
+
+
+def cleanup(site):
+    """Finish work on a site: remove the cached wp-cli.phar and all rwp temp dirs, then the agent."""
+    sess = load_session(site["name"]) or up(site, False, 5)[0]
+    try:
+        code, info = call(site, sess, "purge", out=open(os.devnull, "wb"))
+    finally:
+        down(site, sess, quiet=True)
+    r = info[0] if info else {}
+    removed = r.get("removed") or []
+    log(site["name"], "cleanup removed: " + (", ".join(removed) or "nothing"))
+    print("rwp: removed from the server temp dir: " + (", ".join(removed) or "nothing (already clean)"),
+          file=sys.stderr)
+    print("rwp: agent removed. Nothing from rwp is left on the server.", file=sys.stderr)
+    return code
+
+
+def _print_probe(info):
+    if not info:
+        return
+    w = info.get("wp_cli") or {}
+    if w.get("cmd"):
+        wp_line = f"{w.get('version')} via {w.get('runner')}, on PHP {w.get('cli_php') or '?'}"
+        if w.get("php_cli"):
+            wp_line += f" ({w['php_cli']})"
+        site_mm = ".".join(str(info.get("php", "")).split(".")[:2])
+        if w.get("cli_php") and not str(w["cli_php"]).startswith(site_mm):
+            wp_line += f"\n  WARNING: the site runs PHP {site_mm}; plugins may fail under the CLI's PHP"
+    else:
+        wp_line = f"unavailable — {w.get('error')}"
+    lines = [
+        f"PHP {info.get('php')} ({info.get('sapi')}) as {info.get('user')}, home {info.get('home')}",
+        f"WordPress root: {info.get('wp_root') or 'NOT FOUND — wrong upload folder?'}",
+        f"proc_open: {'yes' if info.get('proc_open') else 'NO (disabled: ' + str(info.get('disabled')) + ')'}",
+        "WP-CLI: " + wp_line,
+    ] + [f"  note: {n}" for n in (w.get("notes") or [])] + [f"agent mode: {info.get('mode')}"]
+    print("\n".join(lines), file=sys.stderr)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__); return 0
+    if argv[0] in ("-V", "--version"):
+        print(VERSION); return 0
+    try:
+        if argv[0] == "site":
+            return cmd_site(argv[1:])
+        return cmd_target(argv[0], argv[1:])
+    except RwpError as e:
+        print(f"rwp: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
