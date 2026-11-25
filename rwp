@@ -96,8 +96,16 @@ def secret_get(account):
 
 def secret_set(account, value):
     if sys.platform == "darwin":
-        subprocess.run(["security", "add-generic-password", "-U", "-s", "rwp", "-a", account, "-w", value],
-                       check=True, capture_output=True)
+        if "\n" in value or "\r" in value:
+            raise RwpError("Passwords with line breaks are not supported")
+        # `-w` last with no value makes security read the password (twice: entry + retype)
+        # from stdin, so it never appears in argv / `ps`.
+        r = subprocess.run(["security", "add-generic-password", "-U", "-s", "rwp", "-a", account, "-w"],
+                           input=f"{value}\n{value}\n", text=True, capture_output=True)
+        # On a retype mismatch + EOF, security stores an EMPTY password and still exits 0,
+        # so read the item back and compare.
+        if r.returncode != 0 or secret_get(account) != value:
+            raise RwpError(f"Could not save the password in the Keychain (account {account})")
         return
     f = HOME / "secrets.json"
     data = json.loads(f.read_text()) if f.exists() else {}
