@@ -99,9 +99,13 @@ def secret_set(account, value):
         if "\n" in value or "\r" in value:
             raise RwpError("Passwords with line breaks are not supported")
         # `-w` last with no value makes security read the password (twice: entry + retype)
-        # from stdin, so it never appears in argv / `ps`.
+        # so it never appears in argv / `ps`. security reads it from /dev/tty whenever a
+        # terminal is attached — it would then ignore our stdin and ask the user itself
+        # ("password data for new item:"). A new session has no controlling terminal, so
+        # it falls back to stdin and stays silent.
         r = subprocess.run(["security", "add-generic-password", "-U", "-s", "rwp", "-a", account, "-w"],
-                           input=f"{value}\n{value}\n", text=True, capture_output=True)
+                           input=f"{value}\n{value}\n", text=True, capture_output=True,
+                           start_new_session=True, timeout=30)
         # On a retype mismatch + EOF, security stores an EMPTY password and still exits 0,
         # so read the item back and compare.
         if r.returncode != 0 or secret_get(account) != value:
@@ -502,26 +506,43 @@ def cmd_site_add(rest, sites):
         if not site["remote_dir"]:
             site.pop("remote_dir")
 
+        account = f"{name}:ftp"
+        have = secret_get(account) is not None
+        login = f"{site['ftp_user']}@{site['ftp_host']}"
+
+        # SFTP: password or SSH key. Asked as an explicit choice, so nobody has to guess
+        # what an empty answer means.
+        method = "password"
         if t == "sftp":
             key = opts.get("ssh_key")
-            if key is None:
-                key = _ask("SSH private key file (empty = use a password or ssh-agent)", old.get("ssh_key", ""),
-                           required=False)
-            if key:
+            if key is None and interactive:
+                old_method = "key" if old.get("ssh_key") or (old and not have) else "password"
+                print(f"\nHow do you log in as {login}?\n"
+                      "  password — you type a password (it is saved in the macOS Keychain)\n"
+                      "  key      — an SSH key, no password")
+                method = _ask("Login method", old_method, choices=("password", "key"))
+                if method == "key":
+                    print("\nPath to the private key file, e.g. ~/.ssh/id_ed25519.\n"
+                          "Press Enter if the key is already in ssh-agent or in ~/.ssh/config.")
+                    key = _ask("Key file", old.get("ssh_key", ""), required=False)
+            elif key is not None:
+                method = "key" if key else "password"
+            elif old.get("ssh_key") or (old and not have):
+                method = "key"
+            if method == "key" and key:
                 if not Path(os.path.expanduser(key)).is_file():
                     raise RwpError(f"Key file not found: {key}")
                 site["ssh_key"] = key
 
-        account = f"{name}:ftp"
-        have = secret_get(account) is not None
-        if t == "sftp" and site.get("ssh_key"):
+        if method == "key":
             if have:
                 secret_del(account)
         else:
-            label = "Password" + (" (Enter = keep the stored one)" if have else "")
-            if t == "sftp" and not have:
-                label += " (Enter = none, use ssh-agent)"
-            pw = _ask(label, "" if (have or t == "sftp") else None, required=not (have or t == "sftp"), secret=True)
+            what = "SFTP" if t == "sftp" else "FTP"
+            label = f"{what} password for {login}"
+            if have:
+                label += " (Enter = keep the saved one)"
+            pw = _ask(label, "" if have else None, required=not have, secret=True)
             if pw:
                 secret_set(account, pw)
     elif t == "local":
@@ -537,7 +558,8 @@ def cmd_site_add(rest, sites):
     if http_user:
         site["http_user"] = http_user
         have = secret_get(f"{name}:http") is not None
-        pw = _ask("Basic-auth password" + (" (Enter = keep)" if have else ""), "" if have else None,
+        pw = _ask(f"Browser (basic-auth) password for {http_user}" + (" (Enter = keep the saved one)" if have else ""),
+                  "" if have else None,
                   required=not have, secret=True)
         if pw:
             secret_set(f"{name}:http", pw)
