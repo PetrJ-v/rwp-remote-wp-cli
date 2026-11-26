@@ -20,6 +20,12 @@ signed HTTPS agent uploaded by FTP.
                                       download one file (to a folder, a file name or stdout)
   rwp NAME put LOCAL [REMOTE] --write [--force]
                                       upload one file; REMOTE ending in / is a folder
+  rwp NAME get -r REMOTE_DIR [LOCAL_PARENT] [--dry-run] [--exclude PAT]… [--force]
+  rwp NAME put -r LOCAL_DIR [REMOTE_PARENT] --write [--dry-run] [--exclude PAT]… [--force]
+                                      copy a folder INTO the parent folder (default: here /
+                                      the site's folder). Same-size files are skipped, so a
+                                      rerun resumes; other existing files need --force.
+                                      Symlinks are skipped. PAT is a glob on the path or name.
                                       Remote paths are relative to the site's folder.
 
 Read-only by default; --write allows commands that change the site.
@@ -28,6 +34,7 @@ Windows Credential Manager ("rwp:<site>:…"), elsewhere ~/.config/rwp/secrets.j
 On Windows run it as: rwp.cmd …  (or: py -3 rwp …)
 """
 
+import fnmatch
 import ftplib
 import functools
 import getpass
@@ -35,12 +42,14 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import secrets
 import shutil
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -232,10 +241,11 @@ def _ftp(site):
     return ftp
 
 
-def _sftp(site, commands, timeout=120):
+def _sftp(site, commands, timeout=120, on_line=None):
     """Runs commands in OpenSSH sftp, in the site's remote dir. Auth order: the site's key
     file, then ssh-agent/default keys, then the stored password (fed via SSH_ASKPASS,
-    so it never appears in argv). Returns (ok, stdout, stderr)."""
+    so it never appears in argv). Returns (ok, stdout, stderr). With on_line, stdout is
+    streamed to it line by line (for progress) and timeout is ignored."""
     if not shutil.which("sftp"):
         raise RwpError("sftp command not found")
     cmd = ["sftp", "-q", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=30",
@@ -265,17 +275,36 @@ def _sftp(site, commands, timeout=120):
                    DISPLAY=env.get("DISPLAY", ":0"))
     script = ""
     if site.get("remote_dir"):
-        script += 'cd "%s"\n' % site["remote_dir"].replace('"', '\\"')
+        script += f"cd {_sftp_q(site['remote_dir'])}\n"
     script += "\n".join(commands) + "\nbye\n"
     try:
-        r = subprocess.run(cmd, input=script, encoding="utf-8", errors="replace", capture_output=True,
-                           env=env, timeout=timeout)
+        if on_line is None:
+            r = subprocess.run(cmd, input=script, encoding="utf-8", errors="replace", capture_output=True,
+                               env=env, timeout=timeout)
+            return r.returncode == 0, r.stdout, r.stderr.strip()
+        with tempfile.TemporaryFile() as errf:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, env=env,
+                                 encoding="utf-8", errors="replace")
+
+            def feed():  # a thread, so a long script can't deadlock against a full stdout pipe
+                try:
+                    p.stdin.write(script)
+                    p.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+            threading.Thread(target=feed, daemon=True).start()
+            out = []
+            for ln in p.stdout:
+                out.append(ln)
+                on_line(ln.rstrip("\n"))
+            p.wait()
+            errf.seek(0)
+            return p.returncode == 0, "".join(out), errf.read().decode("utf-8", "replace").strip()
     except subprocess.TimeoutExpired:
         raise RwpError(f"sftp to {site['ftp_host']} timed out") from None
     finally:
         if askpass:
             os.unlink(askpass)
-    return r.returncode == 0, r.stdout, r.stderr.strip()
 
 
 def _sftp_names(site, before=()):
@@ -379,9 +408,10 @@ def transport_delete(site, filename):
 # Remote paths are relative to the site's folder (remote_dir / local_dir) unless absolute.
 
 def _sftp_q(path):
-    """Quote a path for an sftp batch line. sftp unescapes \\ and \" inside quotes and
-    globs * ? [ ] even there, so those are escaped to keep the path literal."""
-    return '"' + "".join("\\" + c if c in '\\"*?[]' else c for c in path) + '"'
+    """Quote a path for an sftp batch line. Inside double quotes sftp takes * ? [ ]
+    literally (no globbing) and unescapes backslash sequences, so only \\ and " need escaping
+    (checked against OpenSSH sftp)."""
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _sftp_block(out, line):
@@ -400,12 +430,341 @@ def _sftp_block(out, line):
     return block
 
 
-def _ls_size(lines):
-    """Size from a one-line `ls -l` listing of a single file; None if it isn't one."""
-    if not lines or len(lines) != 1 or lines[0][:1] not in "-l":
+def _parse_ls_line(ln):
+    """(type, size, name) from an `ls -l` style line, type being - d or l; None otherwise."""
+    parts = ln.split(None, 8)
+    if len(parts) != 9 or not parts[4].isdigit() or parts[0][:1] not in "-dl":
         return None
-    parts = lines[0].split(None, 8)
-    return int(parts[4]) if len(parts) == 9 and parts[4].isdigit() else None
+    name = parts[8]
+    if parts[0][0] == "l":
+        name = name.split(" -> ", 1)[0]
+    return parts[0][0], int(parts[4]), name.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _ls_size(lines):
+    """Size from a one-line `ls -l` listing of a single regular file; None if it isn't one."""
+    if not lines or len(lines) != 1:
+        return None
+    e = _parse_ls_line(lines[0])
+    return e[1] if e and e[0] == "-" else None
+
+
+def _rjoin(*parts):
+    return posixpath.join(*[p for p in parts if p])
+
+
+def _excluded(rel, patterns):
+    """True if the path, or any folder above it, matches an --exclude pattern
+    (matched against both the relative path and the bare name)."""
+    parts = rel.split("/")
+    for i in range(len(parts)):
+        sub = "/".join(parts[:i + 1])
+        if any(fnmatch.fnmatchcase(sub, p) or fnmatch.fnmatchcase(parts[i], p) for p in patterns):
+            return True
+    return False
+
+
+def _progress(i, n, rel):
+    if sys.stderr.isatty():
+        line = f"rwp: [{i}/{n}] {rel}"
+        cols = shutil.get_terminal_size().columns
+        print("\r" + line[:cols - 1].ljust(cols - 1), end="", file=sys.stderr, flush=True)
+
+
+def _progress_done():
+    if sys.stderr.isatty():
+        print("\r" + " " * (shutil.get_terminal_size().columns - 1) + "\r", end="", file=sys.stderr, flush=True)
+
+
+def _ftp_entries(ftp, path):
+    """(type, size, name) for each entry of a remote FTP folder. MLSD first, LIST as fallback."""
+    try:
+        return [("d" if f["type"] == "dir" else "-", int(f.get("size") or 0), n)
+                for n, f in ftp.mlsd(path, facts=["type", "size"]) if f.get("type") in ("file", "dir")]
+    except ftplib.error_perm as e:
+        if not str(e).startswith(("500", "502")):  # 500/502: MLSD not supported
+            raise
+    lines = []
+    ftp.retrlines("LIST" + (f" {path}" if path else ""), lines.append)
+    return [e for e in map(_parse_ls_line, lines) if e and e[2] not in (".", "..")]
+
+
+def _local_walk(base, excludes=()):
+    """({relpath: size}, [reldirs], [skipped symlinks]) for a local folder."""
+    files, dirs, links = {}, [], []
+    for dp, dns, fns in os.walk(base):
+        rel = os.path.relpath(dp, base)
+        rel = "" if rel == "." else Path(rel).as_posix()
+        for d in list(dns):
+            r = _rjoin(rel, d)
+            if os.path.islink(os.path.join(dp, d)):
+                links.append(r); dns.remove(d)
+            elif _excluded(r, excludes):
+                dns.remove(d)
+            else:
+                dirs.append(r)
+        for f in fns:
+            r = _rjoin(rel, f)
+            p = os.path.join(dp, f)
+            if _excluded(r, excludes):
+                continue
+            if os.path.islink(p):
+                links.append(r)
+            elif os.path.isfile(p):
+                files[r] = os.path.getsize(p)
+    return files, dirs, links
+
+
+def _remote_walk(site, root, excludes=()):
+    """Like _local_walk, for a remote folder. Returns None if it doesn't exist.
+    SFTP lists one tree level per session, so a deep tree costs one login per level."""
+    t = site["transport"]
+    if t == "local":
+        base = Path(site["local_dir"]) / root
+        if not base.exists():
+            return None
+        if not base.is_dir():
+            raise RwpError(f"{root} is a file, not a folder")
+        return _local_walk(base, excludes)
+    if t not in ("sftp", "ftp", "ftps"):
+        raise RwpError(f"File commands don't work with the {t} transport")
+
+    files, dirs, links, warnings = {}, [], [], []
+
+    def add(rel, entries):
+        for typ, size, name in entries:
+            if name in (".", ".."):
+                continue
+            r = _rjoin(rel, name)
+            if _excluded(r, excludes):
+                continue
+            if typ == "l":
+                links.append(r)
+            elif typ == "d":
+                dirs.append(r); nxt.append(r)
+            else:
+                files[r] = size
+
+    def not_a_folder(entries):
+        return (len(entries) == 1 and entries[0][0] == "-"
+                and entries[0][2] == posixpath.basename(root.rstrip("/")))
+
+    level, first = [""], True
+    ftp = _ftp(site) if t in ("ftp", "ftps") else None
+    try:
+        while level:
+            nxt = []
+            if ftp:
+                for rel in level:
+                    try:
+                        entries = _ftp_entries(ftp, _rjoin(root, rel))
+                    except ftplib.error_perm as e:
+                        if first:
+                            return None
+                        warnings.append(f"{_rjoin(root, rel)}: {e}"); continue
+                    if first and not_a_folder(entries):
+                        raise RwpError(f"{root} is a file, not a folder")
+                    add(rel, entries)
+            else:
+                cmds = [f"ls -lan {_sftp_q(_rjoin(root, rel) or '.')}" for rel in level]
+                _, out, err = _sftp(site, cmds, timeout=600)
+                for rel, cmd in zip(level, cmds):
+                    block = _sftp_block(out, cmd)
+                    if block is None:
+                        raise RwpError(f"SFTP listing failed: {err or 'unknown error'}")
+                    entries = [e for e in map(_parse_ls_line, block) if e]
+                    if first and not entries and ("not found" in err or "No such file" in err):
+                        return None
+                    if first and not_a_folder(entries):
+                        raise RwpError(f"{root} is a file, not a folder")
+                    add(rel, entries)
+                if err and not first:
+                    warnings.append(err)
+            level, first = nxt, False
+    finally:
+        if ftp:
+            ftp.quit()
+    for w in warnings:
+        print(f"rwp: warning while listing: {w}", file=sys.stderr)
+    return files, dirs, links
+
+
+def _plan(src_files, dest_size, force):
+    """Split files into (to copy, unchanged by size, conflicts). dest_size(rel) → size or None."""
+    todo, same, conflicts = [], [], []
+    for rel, size in sorted(src_files.items()):
+        have = dest_size(rel)
+        if have is None or force:
+            todo.append(rel)
+        elif have == size:
+            same.append(rel)
+        else:
+            conflicts.append(rel)
+    return todo, same, conflicts
+
+
+def _report_plan(what, todo, same, conflicts, links, sizes, force, dry):
+    total = sum(sizes[r] for r in todo)
+    if links:
+        print(f"rwp: skipping {len(links)} symlink(s): " + ", ".join(links[:5])
+              + (" …" if len(links) > 5 else ""), file=sys.stderr)
+    if conflicts and not force:
+        shown = "\n  ".join(conflicts[:10]) + (f"\n  … and {len(conflicts) - 10} more" if len(conflicts) > 10 else "")
+        raise RwpError(f"{len(conflicts)} file(s) already exist with a different size:\n  {shown}\n"
+                       "Add --force to overwrite them (or --exclude to leave them out).")
+    if dry:
+        for r in todo:
+            print(f"{sizes[r]:>12}  {r}")
+        print(f"rwp: dry run — would {what} {len(todo)} file(s), {_human(total)}"
+              + (f"; {len(same)} unchanged (same size) would be skipped" if same else ""), file=sys.stderr)
+    return total
+
+
+def _get_tree(site, remote, target, force, dry, excludes):
+    base = posixpath.basename(remote.rstrip("/"))
+    if base in ("", "."):
+        base = site["name"]
+    dest = Path(target) / base
+    if dest.exists() and not dest.is_dir():
+        raise RwpError(f"{dest} exists and is not a folder")
+    walk = _remote_walk(site, remote, excludes)
+    if walk is None:
+        raise RwpError(f"Not found on the server: {remote}")
+    files, dirs, links = walk
+
+    def local_size(rel):
+        p = dest / rel
+        return p.stat().st_size if p.is_file() else (-1 if p.exists() else None)
+
+    todo, same, conflicts = _plan(files, local_size, force)
+    _report_plan("download", todo, same, conflicts, links, files, force, dry)
+    if dry:
+        return 0
+
+    for d in [""] + dirs:
+        (dest / d).mkdir(parents=True, exist_ok=True)
+    part = {r: (dest / r).with_name((dest / r).name + ".rwp-part") for r in todo}
+    t = site["transport"]
+    errors = {}
+    try:
+        if t == "sftp" and todo:
+            n = [0]
+
+            def on_line(ln):
+                if ln.startswith("sftp> get "):
+                    n[0] += 1
+                    _progress(n[0], len(todo), todo[n[0] - 1])
+            _, _, err = _sftp(site, [f"get {_sftp_q(_rjoin(remote, r))} {_sftp_q(part[r].as_posix())}" for r in todo],
+                              timeout=None, on_line=on_line)
+            if err:
+                errors["sftp"] = err
+        elif t in ("ftp", "ftps") and todo:
+            ftp = _ftp(site)
+            try:
+                for i, r in enumerate(todo, 1):
+                    _progress(i, len(todo), r)
+                    try:
+                        with open(part[r], "wb") as fh:
+                            ftp.retrbinary(f"RETR {_rjoin(remote, r)}", fh.write)
+                    except ftplib.error_perm as e:
+                        errors[r] = str(e)
+            finally:
+                ftp.quit()
+        elif t == "local":
+            for i, r in enumerate(todo, 1):
+                _progress(i, len(todo), r)
+                shutil.copyfile(Path(site["local_dir"]) / remote / r, part[r])
+        _progress_done()
+        failed = []
+        for r in todo:
+            p = part[r]
+            if p.is_file() and p.stat().st_size == files[r]:
+                os.replace(p, dest / r)
+            else:
+                failed.append(r)
+    finally:
+        for p in part.values():
+            p.unlink(missing_ok=True)
+    return _finish(site, "get", "downloaded", f"{remote} → {dest}", todo, same, failed, errors, files)
+
+
+def _put_tree(site, local, remote_parent, force, dry, excludes):
+    src = Path(local)
+    root = _rjoin(remote_parent.rstrip("/"), src.resolve().name)
+    files, dirs, links = _local_walk(src, excludes)
+    walk = _remote_walk(site, root)
+    rfiles, rdirs = (walk[0], set(walk[1])) if walk else ({}, set())
+
+    todo, same, conflicts = _plan(files, rfiles.get, force)
+    _report_plan("upload", todo, same, conflicts, links, files, force, dry)
+    if dry:
+        return 0
+
+    t = site["transport"]
+    errors = {}
+    new_dirs = ([""] if walk is None else []) + [d for d in dirs if d not in rdirs]
+    if t == "sftp":
+        n = [0]
+
+        def on_line(ln):
+            if ln.startswith("sftp> put "):
+                n[0] += 1
+                _progress(n[0], len(todo), todo[n[0] - 1])
+        cmds = [f"-mkdir {_sftp_q(_rjoin(root, d))}" for d in new_dirs]
+        cmds += [f"put {_sftp_q((src / r).as_posix())} {_sftp_q(_rjoin(root, r))}" for r in todo]
+        if cmds:
+            _, _, err = _sftp(site, cmds, timeout=None, on_line=on_line)
+            if err:
+                errors["sftp"] = err
+    elif t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            for d in new_dirs:
+                try:
+                    ftp.mkd(_rjoin(root, d))
+                except ftplib.error_perm as e:
+                    errors[d or root] = str(e)
+            for i, r in enumerate(todo, 1):
+                _progress(i, len(todo), r)
+                try:
+                    with open(src / r, "rb") as fh:
+                        ftp.storbinary(f"STOR {_rjoin(root, r)}", fh)
+                except ftplib.error_perm as e:
+                    errors[r] = str(e)
+        finally:
+            ftp.quit()
+    elif t == "local":
+        base = Path(site["local_dir"]) / root
+        for d in new_dirs:
+            (base / d).mkdir(parents=True, exist_ok=True)
+        for i, r in enumerate(todo, 1):
+            _progress(i, len(todo), r)
+            shutil.copyfile(src / r, base / r)
+    else:
+        raise RwpError(f"File commands don't work with the {t} transport")
+    _progress_done()
+
+    after = _remote_walk(site, root) if todo else ({}, [], [])
+    got = after[0] if after else {}
+    failed = [r for r in todo if got.get(r) != files[r]]
+    return _finish(site, "put", "uploaded", f"{src} → {root}", todo, same, failed, errors, files)
+
+
+def _finish(site, verb, done, where, todo, same, failed, errors, sizes):
+    bad = set(failed)
+    ok = len(todo) - len(failed)
+    total = sum(sizes[r] for r in todo if r not in bad)
+    log(site["name"], f"{verb} -r {where}: {ok} ok, {len(same)} unchanged, {len(failed)} failed")
+    msg = f"rwp: {done} {ok} file(s), {_human(total)}: {where}"
+    if same:
+        msg += f"; {len(same)} unchanged (same size) skipped"
+    print(msg, file=sys.stderr)
+    if failed:
+        shown = "\n  ".join(failed[:10]) + (f"\n  … and {len(failed) - 10} more" if len(failed) > 10 else "")
+        details = "\n".join(f"  {k}: " + str(v).replace("\n", "\n    ") for k, v in list(errors.items())[:10])
+        print(f"rwp: {len(failed)} file(s) failed:\n  {shown}" + (f"\n{details}" if details else ""), file=sys.stderr)
+        return 1
+    return 0
 
 
 def _remote_size(site, remote):
@@ -474,7 +833,7 @@ def transport_get(site, remote, local):
                             timeout=3600)
         expected = _ls_size(_sftp_block(out, stat_cmd))
         if not Path(local).is_file():
-            raise RwpError(f"Download failed: {err or 'no such file, or it is a folder'}")
+            raise RwpError(f"Download failed: {err or 'no such file, or it is a folder'} (use -r for folders)")
     elif t in ("ftp", "ftps"):
         ftp = _ftp(site)
         try:
@@ -547,22 +906,56 @@ def _human(n):
 
 
 def cmd_files(site, sub, argv):
-    flags = {"--write", "--force"}
-    opts = {a for a in argv if a in flags}
-    unknown = [a for a in argv if a.startswith("--") and a not in flags]
-    if unknown:
-        raise RwpError(f"Unknown option {unknown[0]}")
-    pos = [a for a in argv if a not in flags]
+    flags = {"--write", "--force", "-r", "--recursive", "--dry-run"}
+    opts, pos, excludes, i = set(), [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in flags:
+            opts.add("-r" if a == "--recursive" else a)
+        elif a == "--exclude" or a.startswith("--exclude="):
+            if a == "--exclude":
+                i += 1
+                if i >= len(argv):
+                    raise RwpError("--exclude needs a pattern")
+                excludes.append(argv[i])
+            else:
+                excludes.append(a.split("=", 1)[1])
+        elif a.startswith("-") and a != "-":
+            raise RwpError(f"Unknown option {a}")
+        else:
+            pos.append(a)
+        i += 1
     force = "--force" in opts
+    recursive = "-r" in opts
+    dry = "--dry-run" in opts
     name = site["name"]
+    if sub == "ls" and (recursive or dry or excludes):
+        raise RwpError("ls takes no options")
+    if not recursive and (dry or excludes):
+        raise RwpError("--dry-run and --exclude work with -r (folders)")
 
     if sub == "ls":
         if len(pos) > 1:
             raise RwpError(f"Usage: rwp {name} ls [REMOTE_PATH]")
         for ln in transport_ls(site, pos[0] if pos else ""):
-            if ln.split()[-1:] not in (["."], [".."]):
+            if not ln.rstrip().endswith((" .", " ..", "/.", "/..")):
                 print(ln)
         return 0
+
+    if sub == "get" and recursive:
+        if not 1 <= len(pos) <= 2 or (len(pos) == 2 and pos[1] == "-"):
+            raise RwpError(f"Usage: rwp {name} get -r REMOTE_FOLDER [LOCAL_PARENT] [--dry-run] [--exclude P] [--force]")
+        return _get_tree(site, pos[0], pos[1] if len(pos) == 2 else ".", force, dry, excludes)
+
+    if sub == "put" and recursive:
+        if not 1 <= len(pos) <= 2:
+            raise RwpError(f"Usage: rwp {name} put -r LOCAL_FOLDER [REMOTE_PARENT] --write "
+                           "[--dry-run] [--exclude P] [--force]")
+        if not Path(pos[0]).is_dir():
+            raise RwpError(f"Not a folder: {pos[0]}")
+        if not dry and "--write" not in opts:
+            raise RwpError("put changes files on the server. Add --write if you mean it (or --dry-run to preview).")
+        return _put_tree(site, pos[0], pos[1] if len(pos) == 2 else "", force, dry, excludes)
 
     if sub == "get":
         if not 1 <= len(pos) <= 2:
@@ -604,7 +997,7 @@ def cmd_files(site, sub, argv):
             raise RwpError("put changes files on the server. Add --write if you mean it.")
         local = Path(pos[0])
         if not local.is_file():
-            raise RwpError(f"Not a file: {local}")
+            raise RwpError(f"Not a file: {local}" + (" (use -r for folders)" if local.is_dir() else ""))
         remote = pos[1] if len(pos) == 2 else local.name
         if remote.endswith("/"):
             remote += local.name

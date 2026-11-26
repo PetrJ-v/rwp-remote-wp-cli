@@ -22,9 +22,19 @@ rwp client-live cleanup                       # done with the site: remove the c
 rwp client-live ls wp-content/uploads         # files: no agent, straight over the transport
 rwp client-live get wp-config.php ./backup/   # download one file (or "-" for stdout)
 rwp client-live put fix.css wp-content/themes/x/ --write   # upload one file; writes need --write
+
+rwp client-live get -r wp-content/themes/x ./site --exclude node_modules   # folder → ./site/x
+rwp client-live put -r ./build/x wp-content/themes --write --dry-run       # preview the upload
 ```
 
-`ls`, `get` and `put` don't use the agent. They work over `sftp`, `ftp`/`ftps` and `local`, with paths relative to the site's folder (`--remote-dir`) unless absolute. They handle single files, not folders. `get` and `put` refuse to overwrite an existing file unless you add `--force`, and check the size after the transfer.
+`ls`, `get` and `put` don't use the agent. They work over `sftp`, `ftp`/`ftps` and `local`, with paths relative to the site's folder (`--remote-dir`) unless absolute. A single-file `get` or `put` refuses to overwrite an existing file unless you add `--force`, and checks the size after the transfer.
+
+With `-r`, a folder is copied **into** the target folder (default: the current folder for `get`, the site's folder for `put`):
+- A file that already exists with the **same size** counts as unchanged and is skipped, so a rerun resumes an interrupted copy. A file with a different size stops the whole run before anything is copied. `--force` copies every file again, including same-size ones (use it when a change didn't alter the size).
+- `--dry-run` lists what would be copied. `put -r --dry-run` doesn't need `--write`.
+- `--exclude PAT` (repeatable) is a glob matched against the relative path and the bare name, so `node_modules`, `*.map` or `cache/*` all work. An excluded folder isn't descended into.
+- Symlinks are skipped and listed. Empty folders are created.
+- Each file's size is checked after the transfer. Failures are listed and the exit code is 1. Over sftp, the tree is listed one level per connection.
 
 Between commands, only the downloaded `wp-cli.phar` stays on the server (if the host's own WP-CLI was unusable). It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. `cleanup` removes it, every rwp temp dir owned by the site user and the agent, so nothing from rwp is left.
 
