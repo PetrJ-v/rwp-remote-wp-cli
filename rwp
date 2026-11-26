@@ -74,6 +74,23 @@ class RwpError(Exception):
 
 # --------------------------------------------------------------------------- storage
 
+def _is_terminal(stream):
+    """True for a real terminal. On Windows isatty() is also True for NUL (a character
+    device, e.g. `< NUL` or a scheduled task), so there it must also be a console."""
+    try:
+        if not stream.isatty():
+            return False
+        if sys.platform != "win32":
+            return True
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        mode = wintypes.DWORD()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(mode)))
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def _ensure_dirs():
     for d in (HOME, SESSIONS, LOGS, OUTBOX):
         d.mkdir(parents=True, exist_ok=True)
@@ -159,8 +176,13 @@ def _wincred_set(account, value):
                       CredentialBlobSize=len(blob), CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
                       Persist=_CRED_PERSIST_LOCAL_MACHINE)
     if not adv.CredWriteW(ctypes.byref(cred), 0):
+        code = ctypes.get_last_error()
+        hint = ""
+        if code == 1312:  # ERROR_NO_SUCH_LOGON_SESSION
+            hint = (" This logon session has no Credential Manager (for example an SSH session that logged in"
+                    " with a key). Run rwp in a normal desktop session, or use an SSH key for the site.")
         raise RwpError(f"Could not save the password in Windows Credential Manager (account {account}): "
-                       f"{ctypes.WinError(ctypes.get_last_error()).strerror}")
+                       f"{ctypes.WinError(code).strerror}{hint}")
 
 
 def _wincred_del(account):
@@ -248,7 +270,9 @@ def _sftp(site, commands, timeout=120, on_line=None):
     streamed to it line by line (for progress) and timeout is ignored."""
     if not shutil.which("sftp"):
         raise RwpError("sftp command not found")
-    cmd = ["sftp", "-q", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=30",
+    # Not -q: it silences ssh entirely, so a changed host key showed up only as "Connection
+    # closed". LogLevel=ERROR keeps real errors and drops the "Permanently added" notices.
+    cmd = ["sftp", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=30",
            "-o", "NumberOfPasswordPrompts=1"]
     if site.get("ftp_port"):
         cmd += ["-P", str(site["ftp_port"])]
@@ -281,7 +305,7 @@ def _sftp(site, commands, timeout=120, on_line=None):
         if on_line is None:
             r = subprocess.run(cmd, input=script, encoding="utf-8", errors="replace", capture_output=True,
                                env=env, timeout=timeout)
-            return r.returncode == 0, r.stdout, r.stderr.strip()
+            return r.returncode == 0, r.stdout, _sftp_err(r.stderr)
         with tempfile.TemporaryFile() as errf:
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, env=env,
                                  encoding="utf-8", errors="replace")
@@ -299,12 +323,17 @@ def _sftp(site, commands, timeout=120, on_line=None):
                 on_line(ln.rstrip("\n"))
             p.wait()
             errf.seek(0)
-            return p.returncode == 0, "".join(out), errf.read().decode("utf-8", "replace").strip()
+            return p.returncode == 0, "".join(out), _sftp_err(errf.read().decode("utf-8", "replace"))
     except subprocess.TimeoutExpired:
         raise RwpError(f"sftp to {site['ftp_host']} timed out") from None
     finally:
         if askpass:
             os.unlink(askpass)
+
+
+def _sftp_err(text):
+    """sftp's stderr without its "Connected to HOST." line (printed when not run with -q)."""
+    return "\n".join(ln for ln in text.strip().splitlines() if not ln.startswith("Connected to ")).strip()
 
 
 def _sftp_names(site, before=()):
@@ -465,14 +494,14 @@ def _excluded(rel, patterns):
 
 
 def _progress(i, n, rel):
-    if sys.stderr.isatty():
+    if _is_terminal(sys.stderr):
         line = f"rwp: [{i}/{n}] {rel}"
         cols = shutil.get_terminal_size().columns
         print("\r" + line[:cols - 1].ljust(cols - 1), end="", file=sys.stderr, flush=True)
 
 
 def _progress_done():
-    if sys.stderr.isatty():
+    if _is_terminal(sys.stderr):
         print("\r" + " " * (shutil.get_terminal_size().columns - 1) + "\r", end="", file=sys.stderr, flush=True)
 
 
@@ -1166,7 +1195,7 @@ TRANSPORTS = ("sftp", "ftps", "ftp", "manual", "local")
 
 def _ask(label, default=None, required=True, choices=None, secret=False):
     """Prompt on the terminal. Empty answer → default."""
-    if not sys.stdin.isatty():
+    if not _is_terminal(sys.stdin):
         if default is not None or not required:
             return default
         raise RwpError(f"Missing value for: {label} (pass it as an option, or run in a terminal)")
@@ -1174,7 +1203,10 @@ def _ask(label, default=None, required=True, choices=None, secret=False):
     if choices:
         hint = f" ({'/'.join(choices)})" + hint
     while True:
-        val = getpass.getpass(f"{label}{hint}: ") if secret else input(f"{label}{hint}: ").strip()
+        try:
+            val = getpass.getpass(f"{label}{hint}: ") if secret else input(f"{label}{hint}: ").strip()
+        except EOFError:
+            raise RwpError(f"Input ended while asking for: {label}") from None
         if val == "" and default is not None:
             return default
         if val == "" and not required:
@@ -1194,7 +1226,7 @@ def cmd_site_add(rest, sites):
     opts = _parse_opts(rest[1:] if name else rest, {
         "--url": 1, "--transport": 1, "--ftp-host": 1, "--ftp-user": 1, "--ftp-port": 1, "--remote-dir": 1,
         "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0})
-    interactive = sys.stdin.isatty()
+    interactive = _is_terminal(sys.stdin)
     if interactive:
         print("Adding a site for rwp. Press Enter to accept the value in [brackets].\n")
 
@@ -1445,7 +1477,18 @@ def _print_probe(info):
     print("\n".join(lines), file=sys.stderr)
 
 
+def _utf8_pipes():
+    """On Windows, output that isn't a console (a pipe or a file) would be cp1252 and crash on
+    names like Cyrillic ones. Make it UTF-8; consoles already get Unicode from Python."""
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if not _is_terminal(stream) and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv):
+    _utf8_pipes()
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__); return 0
     if argv[0] in ("-V", "--version"):

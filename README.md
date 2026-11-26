@@ -51,7 +51,8 @@ Running `rwp site add NAME` again edits the site, with the current values offere
 ## Windows
 - Needs Python 3.9+ from python.org (it installs the `py` launcher). Put this folder on `PATH` and run `rwp …`: `rwp.cmd` starts the client.
 - `sftp` uses the OpenSSH client that ships with Windows 10/11. Password login needs OpenSSH 8.4+ (`ssh -V`), because the password is passed through `SSH_ASKPASS_REQUIRE`. With an older version, use an SSH key or ssh-agent.
-- Passwords are kept in Windows Credential Manager.
+- Passwords are kept in Windows Credential Manager. It is available only in a session with a password logon (a normal desktop session). In an SSH session that logged in with a key, saving a password fails; use an SSH key for the site there.
+- Output sent to a pipe or a file is UTF-8 (the console shows Unicode directly).
 - `db export - > dump.sql`: run it from `cmd.exe` or PowerShell 7.4+. Windows PowerShell 5.1 re-encodes redirected output and corrupts the dump.
 
 ## How WP-CLI runs on the host
@@ -72,6 +73,7 @@ Use `--runner system|phar` to force one. If the host disables `proc_open`, the a
 ## Files
 - `rwp`: the client (Python 3.9+, standard library only).
 - `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
+- `tests/windows_transports.py`: end-to-end test of the file commands over SFTP, FTP, FTPS and `local` on Windows, against throwaway servers on 127.0.0.1. Run it with `py -3 tests\windows_transports.py`.
 - `agent/rwp-agent.template.php`: the agent (PHP 7.4+).
 - Config, sessions and logs: `~/.config/rwp/` (override with `RWP_CONFIG`).
 

@@ -12,7 +12,7 @@ Two files make up the whole tool:
 
 ## Development
 
-There is no build step, test suite or linter. Check changes by hand:
+There is no build step or linter. The only automated test is `tests/windows_transports.py`, an end-to-end check of the file commands and transports that runs on Windows only. It needs `pip install asyncssh pyftpdlib pyopenssl` and a password-logon session; see its docstring. Check other changes by hand:
 
 ```
 python3 -m py_compile rwp                     # syntax check the client
@@ -34,11 +34,13 @@ Env overrides: `RWP_CONFIG` (config dir, default `~/.config/rwp/`) and `RWP_TEMP
 
 **Transports.** `transport_list/put/delete` dispatch on `site["transport"]`: `sftp` (shells out to system `sftp` in batch mode; passwords via `SSH_ASKPASS`, never argv), `ftp`/`ftps` (`ftplib`), `local` (file copy) and `manual` (writes to `~/.config/rwp/outbox/` and waits for the user). Passwords (`secret_get/set/del`) live in the macOS Keychain (service `rwp`, via `security` with secrets on stdin), in Windows Credential Manager (`advapi32` through `ctypes`, target `rwp:<account>`), or elsewhere in a plain `secrets.json`.
 
+**sftp invocation.** `_sftp` runs `sftp -o LogLevel=ERROR`, not `-q`: `-q` silences ssh completely, so a changed host key surfaced only as "Connection closed". `_sftp_err` drops sftp's "Connected to HOST." line from stderr.
+
 **File commands** (`ls`/`get`/`put`, `cmd_files`) bypass the agent and use the transport directly. `put` needs `--write`. `sftp` without `-b` keeps going after a failed command and still exits 0, so results are checked by size: an `ls -ln` in the same session is parsed (`_sftp_block`, `_ls_size`). Paths in sftp batch lines go through `_sftp_q`. Inside double quotes OpenSSH sftp takes `* ? [` literally and unescapes `\x`, so only `\` and `"` are escaped (verified against a real sftp-server; escaping glob characters breaks paths). Recursive copies (`_get_tree`/`_put_tree`) walk the tree (`_remote_walk`, `_local_walk`), plan with `_plan` (same size = unchanged, different size = conflict unless `--force`), transfer in one session/connection, then verify every size. `_sftp(on_line=…)` streams stdout so progress can be shown.
 
 To test sftp without a real server: run a throwaway `/usr/sbin/sshd -f <config>` on `127.0.0.1` with its own host key, `AuthorizedKeysFile`, `UsePAM no` and `Subsystem sftp /usr/libexec/sftp-server`, then add a site with `--ssh-key`, `--ftp-port` and `--remote-dir`. `rwp` adds the host key to `~/.ssh/known_hosts` (accept-new), so back that file up first and restore it afterwards.
 
-**Cross-platform.** The client runs on macOS, Windows and Linux. Read and write files with an explicit `encoding="utf-8"`; write the agent as bytes so Windows doesn't turn LF into CRLF; pass local paths to `sftp` with `Path.as_posix()`. On Windows the askpass helper is a `.cmd` that runs `sys.executable`, and `rwp.cmd` is the launcher. `.gitattributes` keeps `rwp.cmd` CRLF and everything else LF. Only the macOS path is tested end-to-end; Windows code paths have no automated checks.
+**Cross-platform.** The client runs on macOS, Windows and Linux. Read and write files with an explicit `encoding="utf-8"`; write the agent as bytes so Windows doesn't turn LF into CRLF; pass local paths to `sftp` with `Path.as_posix()`. On Windows the askpass helper is a `.cmd` that runs `sys.executable`, and `rwp.cmd` is the launcher. `.gitattributes` keeps `rwp.cmd` CRLF and everything else LF. Use `_is_terminal()`, never bare `isatty()`: on Windows `isatty()` is also true for `NUL` (`< NUL`, scheduled tasks), which once made `site add` prompt and hang. `_utf8_pipes()` switches non-console stdout/stderr to UTF-8 on Windows; without it, printing a Cyrillic file name to a pipe crashed with cp1252. Credential Manager fails with error 1312 in a logon session without a password (SSH with a key), so test password storage in a password logon. All file commands and transports were verified on Windows 11 (Python 3.12, OpenSSH 9.5) against local SFTP (asyncssh), FTP/FTPS (pyftpdlib) and `local`; the agent's HTTP side was not.
 
 **Wire protocol.** The request is a POST with a JSON body `{ts, nonce, action, ...}` and header `X-Rwp-Signature` = hex HMAC-SHA256(body, key). The agent answers anything invalid (bad signature, ts outside ±300 s, reused nonce, expired, unconfigured template) with a plain 404. The response is a stream of frames `<type><length>\n<bytes>`: `O` stdout, `E` stderr, `J` JSON, `X` exit code (always last). Changing the framing or the request fields means changing both files together.
 
