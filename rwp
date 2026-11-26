@@ -15,6 +15,12 @@ signed HTTPS agent uploaded by FTP.
   rwp NAME status
   rwp NAME cleanup                    finished with the site: remove the cached wp-cli.phar
                                       and all rwp temp files from the server, and the agent
+  rwp NAME ls [PATH]                  list a remote folder (no agent; sftp/ftp/ftps/local)
+  rwp NAME get REMOTE [LOCAL|-] [--force]
+                                      download one file (to a folder, a file name or stdout)
+  rwp NAME put LOCAL [REMOTE] --write [--force]
+                                      upload one file; REMOTE ending in / is a folder
+                                      Remote paths are relative to the site's folder.
 
 Read-only by default; --write allows commands that change the site.
 Config and sessions: ~/.config/rwp/. Passwords: macOS Keychain (service "rwp"),
@@ -368,6 +374,250 @@ def transport_delete(site, filename):
     return None
 
 
+# --------------------------------------------------------------------------- file commands
+# ls / get / put work directly over the site's transport; no agent is involved.
+# Remote paths are relative to the site's folder (remote_dir / local_dir) unless absolute.
+
+def _sftp_q(path):
+    """Quote a path for an sftp batch line. sftp unescapes \\ and \" inside quotes and
+    globs * ? [ ] even there, so those are escaped to keep the path literal."""
+    return '"' + "".join("\\" + c if c in '\\"*?[]' else c for c in path) + '"'
+
+
+def _sftp_block(out, line):
+    """Output lines of one command from an sftp session transcript."""
+    lines = out.splitlines()
+    marker = f"sftp> {line}"
+    starts = [i for i, ln in enumerate(lines) if ln.rstrip() == marker]
+    if not starts:
+        return None
+    block = []
+    for ln in lines[starts[-1] + 1:]:
+        if ln.startswith("sftp>"):
+            break
+        if ln.strip():
+            block.append(ln)
+    return block
+
+
+def _ls_size(lines):
+    """Size from a one-line `ls -l` listing of a single file; None if it isn't one."""
+    if not lines or len(lines) != 1 or lines[0][:1] not in "-l":
+        return None
+    parts = lines[0].split(None, 8)
+    return int(parts[4]) if len(parts) == 9 and parts[4].isdigit() else None
+
+
+def _remote_size(site, remote):
+    """Size of a remote regular file, or None if it isn't there (or isn't a file)."""
+    t = site["transport"]
+    if t == "sftp":
+        cmd = f"ls -ln {_sftp_q(remote)}"
+        _, out, _ = _sftp(site, [cmd])
+        return _ls_size(_sftp_block(out, cmd))
+    if t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            ftp.voidcmd("TYPE I")
+            return ftp.size(remote)
+        except ftplib.Error:
+            return None
+        finally:
+            ftp.quit()
+    if t == "local":
+        p = Path(site["local_dir"]) / remote
+        return p.stat().st_size if p.is_file() else None
+    raise RwpError(f"File commands don't work with the {t} transport")
+
+
+def transport_ls(site, remote):
+    """ls -l style lines for a remote folder (or one file)."""
+    t = site["transport"]
+    if t == "sftp":
+        cmd = f"ls -la {_sftp_q(remote)}" if remote else "ls -la"
+        _, out, err = _sftp(site, [cmd])
+        block = _sftp_block(out, cmd)
+        if block is None or (not block and err):
+            raise RwpError(f"SFTP listing failed: {err or 'unknown error'}")
+        return block
+    if t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        lines = []
+        try:
+            ftp.retrlines("LIST" + (f" {remote}" if remote else ""), lines.append)
+        except ftplib.error_perm as e:
+            raise RwpError(f"FTP listing failed: {e}") from None
+        finally:
+            ftp.quit()
+        return lines
+    if t == "local":
+        import stat as st
+        p = Path(site["local_dir"]) / remote
+        if not p.exists():
+            raise RwpError(f"Not found: {p}")
+        lines = []
+        for e in sorted(p.iterdir(), key=lambda x: x.name) if p.is_dir() else [p]:
+            s = e.lstat()
+            lines.append(f"{st.filemode(s.st_mode)} {s.st_size:>12} "
+                         f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(s.st_mtime))} {e.name}")
+        return lines
+    raise RwpError(f"File commands don't work with the {t} transport")
+
+
+def transport_get(site, remote, local):
+    """Download one remote file to the local path; returns its size. Checks the size."""
+    t = site["transport"]
+    if t == "sftp":
+        # sftp keeps going after a failed command (and exits 0), so check the result ourselves.
+        stat_cmd = f"ls -ln {_sftp_q(remote)}"
+        _, out, err = _sftp(site, [stat_cmd, f"get {_sftp_q(remote)} {_sftp_q(Path(local).as_posix())}"],
+                            timeout=3600)
+        expected = _ls_size(_sftp_block(out, stat_cmd))
+        if not Path(local).is_file():
+            raise RwpError(f"Download failed: {err or 'no such file, or it is a folder'}")
+    elif t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            ftp.voidcmd("TYPE I")
+            try:
+                expected = ftp.size(remote)
+            except ftplib.Error:
+                expected = None
+            with open(local, "wb") as fh:
+                ftp.retrbinary(f"RETR {remote}", fh.write)
+        except ftplib.error_perm as e:
+            raise RwpError(f"Download failed: {e}") from None
+        finally:
+            ftp.quit()
+    elif t == "local":
+        src = Path(site["local_dir"]) / remote
+        if not src.is_file():
+            raise RwpError(f"Not a file: {src}")
+        shutil.copyfile(src, local)
+        expected = src.stat().st_size
+    else:
+        raise RwpError(f"File commands don't work with the {t} transport")
+    size = Path(local).stat().st_size
+    if expected is not None and size != expected:
+        raise RwpError(f"Download incomplete: got {size} of {expected} bytes")
+    return size
+
+
+def transport_upload(site, local, remote):
+    """Upload one local file to the remote path; returns its size. Checks the size."""
+    t = site["transport"]
+    expected = Path(local).stat().st_size
+    if t == "sftp":
+        stat_cmd = f"ls -ln {_sftp_q(remote)}"
+        _, out, err = _sftp(site, [f"put {_sftp_q(Path(local).as_posix())} {_sftp_q(remote)}", stat_cmd],
+                            timeout=3600)
+        size = _ls_size(_sftp_block(out, stat_cmd))
+        if size is None:
+            raise RwpError(f"Upload failed: {err or 'file not on the server afterwards'}")
+    elif t in ("ftp", "ftps"):
+        ftp = _ftp(site)
+        try:
+            with open(local, "rb") as fh:
+                ftp.storbinary(f"STOR {remote}", fh)
+            ftp.voidcmd("TYPE I")
+            try:
+                size = ftp.size(remote)
+            except ftplib.Error:
+                size = None
+        except ftplib.error_perm as e:
+            raise RwpError(f"Upload failed: {e}") from None
+        finally:
+            ftp.quit()
+    elif t == "local":
+        dest = Path(site["local_dir"]) / remote
+        shutil.copyfile(local, dest)
+        size = dest.stat().st_size
+    else:
+        raise RwpError(f"File commands don't work with the {t} transport")
+    if size is not None and size != expected:
+        raise RwpError(f"Upload incomplete: {size} of {expected} bytes on the server")
+    return expected
+
+
+def _human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def cmd_files(site, sub, argv):
+    flags = {"--write", "--force"}
+    opts = {a for a in argv if a in flags}
+    unknown = [a for a in argv if a.startswith("--") and a not in flags]
+    if unknown:
+        raise RwpError(f"Unknown option {unknown[0]}")
+    pos = [a for a in argv if a not in flags]
+    force = "--force" in opts
+    name = site["name"]
+
+    if sub == "ls":
+        if len(pos) > 1:
+            raise RwpError(f"Usage: rwp {name} ls [REMOTE_PATH]")
+        for ln in transport_ls(site, pos[0] if pos else ""):
+            if ln.split()[-1:] not in (["."], [".."]):
+                print(ln)
+        return 0
+
+    if sub == "get":
+        if not 1 <= len(pos) <= 2:
+            raise RwpError(f"Usage: rwp {name} get REMOTE_FILE [LOCAL_PATH | -] [--force]")
+        remote = pos[0]
+        base = remote.rstrip("/").rsplit("/", 1)[-1]
+        target = pos[1] if len(pos) == 2 else "."
+        if target == "-":  # to stdout, through a private temp file
+            tmpdir = tempfile.mkdtemp(prefix="rwp-get-")
+            try:
+                part = Path(tmpdir) / base
+                transport_get(site, remote, part)
+                with open(part, "rb") as fh:
+                    shutil.copyfileobj(fh, sys.stdout.buffer)
+                sys.stdout.buffer.flush()
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            log(name, f"get {remote} -> stdout")
+            return 0
+        dest = Path(target)
+        if dest.is_dir() or target.endswith(("/", os.sep)):
+            dest = dest / base
+        if dest.exists() and not force:
+            raise RwpError(f"{dest} already exists. Add --force to overwrite it.")
+        part = dest.with_name(dest.name + ".rwp-part")
+        try:
+            size = transport_get(site, remote, part)
+            os.replace(part, dest)
+        finally:
+            part.unlink(missing_ok=True)
+        log(name, f"get {remote} -> {dest} ({size} bytes)")
+        print(f"rwp: {remote} → {dest} ({_human(size)})", file=sys.stderr)
+        return 0
+
+    if sub == "put":
+        if not 1 <= len(pos) <= 2:
+            raise RwpError(f"Usage: rwp {name} put LOCAL_FILE [REMOTE_PATH] --write [--force]")
+        if "--write" not in opts:
+            raise RwpError("put changes files on the server. Add --write if you mean it.")
+        local = Path(pos[0])
+        if not local.is_file():
+            raise RwpError(f"Not a file: {local}")
+        remote = pos[1] if len(pos) == 2 else local.name
+        if remote.endswith("/"):
+            remote += local.name
+        if not force and _remote_size(site, remote) is not None:
+            raise RwpError(f"{remote} already exists on the server. Add --force to overwrite it.")
+        size = transport_upload(site, str(local), remote)
+        log(name, f"put {local} -> {remote} ({size} bytes)")
+        print(f"rwp: {local} → {remote} ({_human(size)})", file=sys.stderr)
+        return 0
+
+    raise RwpError(f"Unknown file command {sub}")
+
+
 # --------------------------------------------------------------------------- agent protocol
 
 def _session_path(name):
@@ -702,6 +952,8 @@ def _parse_opts(argv, spec):
 def cmd_target(name, argv):
     site = get_site(name)
     site["name"] = name
+    if argv and argv[0] in ("ls", "get", "put"):
+        return cmd_files(site, argv[0], argv[1:])
     sub = argv[0] if argv and argv[0] in ("probe", "up", "down", "status", "cleanup") else None
     if sub:
         argv = argv[1:]

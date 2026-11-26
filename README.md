@@ -18,7 +18,13 @@ rwp client-live -- option get home
 rwp client-live down
 
 rwp client-live cleanup                       # done with the site: remove the cached wp-cli.phar too
+
+rwp client-live ls wp-content/uploads         # files: no agent, straight over the transport
+rwp client-live get wp-config.php ./backup/   # download one file (or "-" for stdout)
+rwp client-live put fix.css wp-content/themes/x/ --write   # upload one file; writes need --write
 ```
+
+`ls`, `get` and `put` don't use the agent. They work over `sftp`, `ftp`/`ftps` and `local`, with paths relative to the site's folder (`--remote-dir`) unless absolute. They handle single files, not folders. `get` and `put` refuse to overwrite an existing file unless you add `--force`, and check the size after the transfer.
 
 Between commands, only the downloaded `wp-cli.phar` stays on the server (if the host's own WP-CLI was unusable). It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. `cleanup` removes it, every rwp temp dir owned by the site user and the agent, so nothing from rwp is left.
 
