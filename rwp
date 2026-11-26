@@ -17,10 +17,13 @@ signed HTTPS agent uploaded by FTP.
                                       and all rwp temp files from the server, and the agent
 
 Read-only by default; --write allows commands that change the site.
-Config and sessions: ~/.config/rwp/. Passwords: macOS Keychain (service "rwp").
+Config and sessions: ~/.config/rwp/. Passwords: macOS Keychain (service "rwp"),
+Windows Credential Manager ("rwp:<site>:…"), elsewhere ~/.config/rwp/secrets.json.
+On Windows run it as: rwp.cmd …  (or: py -3 rwp …)
 """
 
 import ftplib
+import functools
 import getpass
 import hashlib
 import hmac
@@ -46,6 +49,8 @@ LOGS = HOME / "log"
 OUTBOX = HOME / "outbox"
 TEMPLATE = Path(os.environ.get("RWP_TEMPLATE", Path(__file__).resolve().parent / "agent" / "rwp-agent.template.php"))
 DEFAULT_TTL = 15  # minutes
+SECRET_STORE = {"darwin": "macOS Keychain", "win32": "Windows Credential Manager"}.get(
+    sys.platform, "file ~/.config/rwp/secrets.json (plain text, mode 600)")
 
 
 class RwpError(Exception):
@@ -64,13 +69,13 @@ def _write_private(path, data):
     path = Path(path)
     tmp = path.with_suffix(path.suffix + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(data)
     os.replace(tmp, path)
 
 
 def load_sites():
-    return json.loads(SITES.read_text()) if SITES.exists() else {}
+    return json.loads(SITES.read_text(encoding="utf-8")) if SITES.exists() else {}
 
 
 def save_sites(sites):
@@ -85,13 +90,78 @@ def get_site(name):
     return sites[name]
 
 
+@functools.lru_cache(maxsize=None)
+def _wincred():
+    """Windows Credential Manager (advapi32) through ctypes. Entries are generic
+    credentials named "rwp:<account>", visible in Control Panel → Credential Manager."""
+    import ctypes
+    from ctypes import wintypes
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                    ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                    ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                    ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                    ("UserName", wintypes.LPWSTR)]
+
+    pcred = ctypes.POINTER(CREDENTIAL)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(pcred)]
+    adv.CredReadW.restype = wintypes.BOOL
+    adv.CredWriteW.argtypes = [pcred, wintypes.DWORD]
+    adv.CredWriteW.restype = wintypes.BOOL
+    adv.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    adv.CredDeleteW.restype = wintypes.BOOL
+    adv.CredFree.argtypes = [ctypes.c_void_p]
+    adv.CredFree.restype = None
+    return ctypes, CREDENTIAL, adv
+
+
+_CRED_TYPE_GENERIC = 1
+_CRED_PERSIST_LOCAL_MACHINE = 2
+
+
+def _wincred_get(account):
+    ctypes, CREDENTIAL, adv = _wincred()
+    p = ctypes.POINTER(CREDENTIAL)()
+    if not adv.CredReadW(f"rwp:{account}", _CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
+        return None
+    try:
+        c = p.contents
+        return ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize).decode("utf-16-le")
+    finally:
+        adv.CredFree(p)
+
+
+def _wincred_set(account, value):
+    ctypes, CREDENTIAL, adv = _wincred()
+    blob = value.encode("utf-16-le")
+    if len(blob) > 2560:
+        raise RwpError("Password is too long for Windows Credential Manager")
+    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    cred = CREDENTIAL(Type=_CRED_TYPE_GENERIC, TargetName=f"rwp:{account}", UserName=account,
+                      CredentialBlobSize=len(blob), CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
+                      Persist=_CRED_PERSIST_LOCAL_MACHINE)
+    if not adv.CredWriteW(ctypes.byref(cred), 0):
+        raise RwpError(f"Could not save the password in Windows Credential Manager (account {account}): "
+                       f"{ctypes.WinError(ctypes.get_last_error()).strerror}")
+
+
+def _wincred_del(account):
+    _, _, adv = _wincred()
+    adv.CredDeleteW(f"rwp:{account}", _CRED_TYPE_GENERIC, 0)
+
+
 def secret_get(account):
     if sys.platform == "darwin":
         r = subprocess.run(["security", "find-generic-password", "-s", "rwp", "-a", account, "-w"],
                            capture_output=True, text=True)
         return r.stdout.rstrip("\n") if r.returncode == 0 else None
+    if sys.platform == "win32":
+        return _wincred_get(account)
     f = HOME / "secrets.json"
-    return json.loads(f.read_text()).get(account) if f.exists() else None
+    return json.loads(f.read_text(encoding="utf-8")).get(account) if f.exists() else None
 
 
 def secret_set(account, value):
@@ -111,8 +181,11 @@ def secret_set(account, value):
         if r.returncode != 0 or secret_get(account) != value:
             raise RwpError(f"Could not save the password in the Keychain (account {account})")
         return
+    if sys.platform == "win32":
+        _wincred_set(account, value)
+        return
     f = HOME / "secrets.json"
-    data = json.loads(f.read_text()) if f.exists() else {}
+    data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
     data[account] = value
     _write_private(f, json.dumps(data))
 
@@ -120,11 +193,19 @@ def secret_set(account, value):
 def secret_del(account):
     if sys.platform == "darwin":
         subprocess.run(["security", "delete-generic-password", "-s", "rwp", "-a", account], capture_output=True)
+    elif sys.platform == "win32":
+        _wincred_del(account)
+    else:
+        f = HOME / "secrets.json"
+        if f.exists():
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if data.pop(account, None) is not None:
+                _write_private(f, json.dumps(data))
 
 
 def log(site_name, line):
     _ensure_dirs()
-    with open(LOGS / f"{site_name}.log", "a") as fh:
+    with open(LOGS / f"{site_name}.log", "a", encoding="utf-8") as fh:
         fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
 
 
@@ -162,10 +243,18 @@ def _sftp(site, commands, timeout=120):
     askpass = None
     pw = secret_get(f"{site['name']}:ftp")
     if pw:
-        fd, askpass = tempfile.mkstemp(prefix="rwp-askpass-")
-        with os.fdopen(fd, "w") as fh:
-            fh.write('#!/bin/sh\nprintf "%s\\n" "$RWP_SFTP_PASS"\n')
-        os.chmod(askpass, 0o700)
+        if sys.platform == "win32":
+            # Windows can't run a #!/bin/sh script; a .cmd that has Python print the
+            # variable avoids cmd.exe's escaping of %, ^, & and ! in passwords.
+            fd, askpass = tempfile.mkstemp(prefix="rwp-askpass-", suffix=".cmd")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f'@"{sys.executable}" -c "import os,sys;'
+                         f"sys.stdout.buffer.write(os.environ['RWP_SFTP_PASS'].encode()+bytes([10]))\"\n")
+        else:
+            fd, askpass = tempfile.mkstemp(prefix="rwp-askpass-")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$RWP_SFTP_PASS"\n')
+            os.chmod(askpass, 0o700)
         env.update(SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", RWP_SFTP_PASS=pw,
                    DISPLAY=env.get("DISPLAY", ":0"))
     script = ""
@@ -173,8 +262,8 @@ def _sftp(site, commands, timeout=120):
         script += 'cd "%s"\n' % site["remote_dir"].replace('"', '\\"')
     script += "\n".join(commands) + "\nbye\n"
     try:
-        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=timeout,
-                           )
+        r = subprocess.run(cmd, input=script, encoding="utf-8", errors="replace", capture_output=True,
+                           env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RwpError(f"sftp to {site['ftp_host']} timed out") from None
     finally:
@@ -217,9 +306,11 @@ def transport_put(site, filename, content):
         try:
             src = os.path.join(tmpdir, filename)
             fd = os.open(src, os.O_WRONLY | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(content)
-            names = _sftp_names(site, before=[f'put "{src}" "{filename}"', f'chmod 644 "{filename}"'])
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content.encode("utf-8"))
+            # Forward slashes: sftp treats a backslash in a quoted path as an escape (Windows paths).
+            names = _sftp_names(site, before=[f'put "{Path(src).as_posix()}" "{filename}"',
+                                              f'chmod 644 "{filename}"'])
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
         if filename not in names:
@@ -237,12 +328,12 @@ def transport_put(site, filename, content):
             ftp.quit()
     elif t == "local":
         dest = Path(site["local_dir"]) / filename
-        dest.write_text(content)
+        dest.write_bytes(content.encode("utf-8"))  # bytes: no CRLF translation on Windows
         os.chmod(dest, 0o644)
     elif t == "manual":
         d = OUTBOX / site["name"]
         d.mkdir(parents=True, exist_ok=True)
-        (d / filename).write_text(content)
+        (d / filename).write_bytes(content.encode("utf-8"))
         print(f"Upload this file to the WordPress root of {site['url']}:\n  {d / filename}", file=sys.stderr)
         input("Press Enter once it is uploaded… ")
     else:
@@ -287,7 +378,7 @@ def load_session(name):
     p = _session_path(name)
     if not p.exists():
         return None
-    s = json.loads(p.read_text())
+    s = json.loads(p.read_text(encoding="utf-8"))
     if s["expires"] <= time.time():
         p.unlink()
         return None
@@ -358,7 +449,7 @@ def up(site, write=False, ttl=DEFAULT_TTL, quiet=False):
     filename = f"rwp-{secrets.token_hex(6)}.php"
     expires = int(time.time()) + ttl * 60
     mode = "write" if write else "read"
-    php = TEMPLATE.read_text()
+    php = TEMPLATE.read_text(encoding="utf-8")
     for ph, val in (("__RWP_KEY__", key), ("__RWP_EXPIRES__", str(expires)), ("__RWP_MODE__", mode)):
         if php.count(ph) != 1:
             raise RwpError(f"Template placeholder {ph} missing or duplicated")
@@ -485,7 +576,7 @@ def cmd_site_add(rest, sites):
               "  ftps   — FTP with TLS encryption\n"
               "  ftp    — plain FTP, password travels unencrypted\n"
               "  manual — rwp writes the file, you upload it yourself\n"
-              "  local  — a WordPress folder on this Mac (testing)")
+              "  local  — a WordPress folder on this computer (testing)")
     t = opts.get("transport") or _ask("Transport", old.get("transport", "sftp"), choices=TRANSPORTS)
     if t not in TRANSPORTS:
         raise RwpError("transport must be one of: " + ", ".join(TRANSPORTS))
@@ -518,7 +609,7 @@ def cmd_site_add(rest, sites):
             if key is None and interactive:
                 old_method = "key" if old.get("ssh_key") or (old and not have) else "password"
                 print(f"\nHow do you log in as {login}?\n"
-                      "  password — you type a password (it is saved in the macOS Keychain)\n"
+                      f"  password — you type a password (it is saved in the {SECRET_STORE})\n"
                       "  key      — an SSH key, no password")
                 method = _ask("Login method", old_method, choices=("password", "key"))
                 if method == "key":

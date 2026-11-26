@@ -1,0 +1,4 @@
+# rwp.cmd must keep CRLF for cmd.exe; the client and the agent stay LF everywhere.
+*.cmd text eol=crlf
+rwp text eol=lf
+*.php text eol=lf

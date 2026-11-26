@@ -25,12 +25,18 @@ Between commands, only the downloaded `wp-cli.phar` stays on the server (if the 
 `--url` is the URL of the folder that holds `wp-load.php`, and `--remote-dir` is the same folder as seen over FTP.
 
 ## Transports
-- `ftp` / `ftps` upload and delete automatically. The password is stored in the macOS Keychain (service `rwp`).
+- `ftp` / `ftps` upload and delete automatically. The password is stored in the macOS Keychain (service `rwp`), in Windows Credential Manager (entries `rwp:<site>:…`), or on other systems in `~/.config/rwp/secrets.json` (plain text, mode 600).
 - `sftp` (file transfer over SSH) uses the system `sftp`. It authenticates with `--ssh-key`, ssh-agent or the stored password; the password goes through `SSH_ASKPASS`, never through argv. `--ftp-host` may be an alias from `~/.ssh/config`. New host keys are accepted on first use.
 - `manual` writes the agent to `~/.config/rwp/outbox/<site>/` and waits for you to upload it.
 - `local` copies the agent into a local WordPress root, for testing against Local sites. `.local`/`.test` domains get `--insecure` automatically because their certificates are self-signed.
 
 Running `rwp site add NAME` again edits the site, with the current values offered as defaults. After saving, `site add` logs in and checks that `wp-load.php` is in the chosen folder.
+
+## Windows
+- Needs Python 3.9+ from python.org (it installs the `py` launcher). Put this folder on `PATH` and run `rwp …`: `rwp.cmd` starts the client.
+- `sftp` uses the OpenSSH client that ships with Windows 10/11. Password login needs OpenSSH 8.4+ (`ssh -V`), because the password is passed through `SSH_ASKPASS_REQUIRE`. With an older version, use an SSH key or ssh-agent.
+- Passwords are kept in Windows Credential Manager.
+- `db export - > dump.sql`: run it from `cmd.exe` or PowerShell 7.4+. Windows PowerShell 5.1 re-encodes redirected output and corrupts the dump.
 
 ## How WP-CLI runs on the host
 The agent starts WP-CLI with `proc_open` (an argv array, no shell):
@@ -49,6 +55,7 @@ Use `--runner system|phar` to force one. If the host disables `proc_open`, the a
 
 ## Files
 - `rwp`: the client (Python 3.9+, standard library only).
+- `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
 - `agent/rwp-agent.template.php`: the agent (PHP 7.4+).
 - Config, sessions and logs: `~/.config/rwp/` (override with `RWP_CONFIG`).
 
