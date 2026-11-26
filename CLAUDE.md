@@ -1,0 +1,51 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`rwp` runs real WP-CLI on WordPress sites reachable only by SFTP/FTP (no shell). The client uploads a temporary PHP agent with a fresh key, sends it HMAC-signed HTTPS requests, streams the output back, then deletes the agent. README.md is the user-facing reference (usage, transports, security model, planned work).
+
+Two files make up the whole tool:
+- `rwp`: the client. One Python 3.9+ script, **standard library only** (no dependencies, no packaging). Symlinked from `~/.local/bin/rwp`, so edits take effect right away.
+- `agent/rwp-agent.template.php`: the agent, PHP 7.4+. It must stay a single self-contained file that runs on cheap shared hosts.
+
+## Development
+
+There is no build step, test suite or linter. Check changes by hand:
+
+```
+python3 -m py_compile rwp                     # syntax check the client
+php -l agent/rwp-agent.template.php           # syntax check the agent
+rwp site add test --transport local --local-dir "<WP root>" --url https://<site>.local
+rwp test probe
+rwp test -- option get home                   # read-only path
+rwp test --write -- cache flush               # write path
+rwp test cleanup
+```
+
+The `local` transport copies the agent into a LocalWP site's WordPress root (under `~/Local Sites/<site>/app/public`); `.local`/`.test` URLs get `--insecure` automatically. Use a Local site for testing, never a client live site.
+
+Env overrides: `RWP_CONFIG` (config dir, default `~/.config/rwp/`) and `RWP_TEMPLATE` (agent template path). Point `RWP_CONFIG` at a scratch dir to test without touching real site config.
+
+## Architecture
+
+**Session lifecycle (client).** `up()` fills the template's three placeholders (`__RWP_KEY__`, `__RWP_EXPIRES__`, `__RWP_MODE__`; each must occur exactly once), writes the session to `~/.config/rwp/sessions/<site>.json` *before* uploading (so `down` can always clean up), uploads under a random `rwp-<hex>.php` name, then pings. `down()` sends a `destroy` request and also deletes the file through the transport, checking it is gone. A one-shot `rwp NAME -- …` does up → run → down in a `try/finally`. `up`/`down` keep one agent alive across commands; `cmd_target` reuses a live session if there is one.
+
+**Transports.** `transport_list/put/delete` dispatch on `site["transport"]`: `sftp` (shells out to system `sftp` in batch mode; passwords via `SSH_ASKPASS`, never argv), `ftp`/`ftps` (`ftplib`), `local` (file copy) and `manual` (writes to `~/.config/rwp/outbox/` and waits for the user). Passwords live in the macOS Keychain (service `rwp`) via `security`, with secrets passed on stdin.
+
+**Wire protocol.** The request is a POST with a JSON body `{ts, nonce, action, ...}` and header `X-Rwp-Signature` = hex HMAC-SHA256(body, key). The agent answers anything invalid (bad signature, ts outside ±300 s, reused nonce, expired, unconfigured template) with a plain 404. The response is a stream of frames `<type><length>\n<bytes>`: `O` stdout, `E` stderr, `J` JSON, `X` exit code (always last). Changing the framing or the request fields means changing both files together.
+
+**Agent actions:** `ping` (cheap liveness check), `probe` (host capabilities + WP-CLI discovery), `wp` (run WP-CLI), `destroy` (delete self + state dir), `purge` (used by `cleanup`: remove every `rwp-*` temp dir owned by this user, including the cached `wp-cli.phar`, then self).
+
+**Agent state** lives in `sys_get_temp_dir()/rwp-<hash>/`, outside the web root: nonce files and the cached `wp-cli.phar` (downloaded once and checked against its SHA-512).
+
+**Running WP-CLI** (`rwpFindWp`): `proc_open` with an argv array, never a shell. The runner is `system` (`wp` on PATH) or `phar` (a PHP CLI binary, preferring the site's PHP version, plus the cached phar). `--path=<agent dir>` is added unless the caller passed one.
+
+**Read-only guard** (`rwpIsReadOnly` in the agent): deny-by-default. A command passes only if its first positionals contain a known read verb and no write verb, with special cases for `db`, `search-replace`, `eval`/`shell`/`import`/`export` and `--exec`/`--require`. It is enforced **on the server** from `RWP_MODE`, so the client's `--write` flag only picks which mode the agent is uploaded with. When adding support for a new command, keep it conservative: an unknown verb must be refused.
+
+## Conventions
+
+- Client errors are raised as `RwpError` and printed as `rwp: …` with exit code 2. Status messages go to stderr; stdout carries only WP-CLI output, so things like `db export - > file.sql` stay byte-clean.
+- Every up/run/down/cleanup is appended to `~/.config/rwp/log/<site>.log`.
+- User-facing text (README, help, messages) uses plain, short sentences.
