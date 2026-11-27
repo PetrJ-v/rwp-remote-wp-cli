@@ -113,10 +113,8 @@ jobs:
   windows-transports:
     name: Windows end-to-end test (SFTP, FTP, FTPS, local)
     runs-on: windows-latest
-    # Not yet confirmed on GitHub's runners: the test stores passwords in Credential
-    # Manager, which fails in a logon session without a password (error 1312). Remove
-    # continue-on-error once it has passed here.
-    continue-on-error: true
+    # The test stores passwords in Credential Manager. That fails in a logon session
+    # without a password (error 1312), but works on GitHub's runners.
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
