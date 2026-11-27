@@ -4,6 +4,23 @@ Runs real WP-CLI on a WordPress site that you can reach only by FTP. `rwp` uploa
 temporary PHP agent with a fresh key, sends it signed HTTPS requests, streams the
 output back, and deletes the agent when the task is done.
 
+## Why
+
+Many WordPress sites live on hosting that gives you SFTP or FTP but no SSH: cheap shared hosting, managed plans, a client's old server. WP-CLI needs a shell, so on those sites you are left with wp-admin, phpMyAdmin and copying files by hand. `rwp` gives you real WP-CLI there anyway, with nothing installed on the site for good.
+
+Use it to:
+- check a site you've just been handed: plugin and theme versions, `wp core verify-checksums`, users, cron, options;
+- flush caches, run updates, deactivate a broken plugin, reset a password (with `--write`);
+- export the database to your computer (`db export -`) and pull files (`get -r`) to build a local copy;
+- let an AI coding agent such as Claude Code work on a site that has no SSH, read-only unless you allow writes.
+
+How it compares:
+- **`wp --ssh=` and WP-CLI aliases** need SSH. `rwp` needs only SFTP/FTP and HTTPS.
+- **Management plugins and dashboards** stay installed on the site and usually go through a third-party service. `rwp` leaves nothing behind (`cleanup` removes even the cache), and the only parties are your computer and the site.
+- **A PHP file manager or web shell** stays on the server and waits for anyone who finds it. The `rwp` agent lives for minutes, answers only signed requests, and is read-only unless you upload it with `--write`.
+
+What the host needs: PHP 7.4+ with `proc_open` allowed, a PHP CLI binary (or `wp` on the account's PATH), and outbound HTTPS once to download `wp-cli.phar` if the host has no usable WP-CLI. `rwp NAME probe` checks all of this. What you need: Python 3.9+, and the system `sftp` for the SFTP transport.
+
 ## Install
 
 ### With Claude Code (recommended)
@@ -98,8 +115,11 @@ Use `--runner system|phar` to force one. If the host disables `proc_open`, the a
 - Every command is logged locally in `~/.config/rwp/log/<site>.log`.
 - The unconfigured template in this folder is inert (404).
 
+Known limits and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
 ## Files
 - `rwp`: the client (Python 3.9+, standard library only).
+- `LICENSE`: MIT. `SECURITY.md`: what the agent protects against, known limits, reporting.
 - `install/`: the installers (`install.sh` for macOS/Linux, `install.ps1` for Windows), `claude_section.py` that both use to add `claude-section.md` to `~/.claude/CLAUDE.md`. `INSTALL.md`: the steps an agent follows.
 - `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
 - `tests/windows_transports.py`: end-to-end test of the file commands over SFTP, FTP, FTPS and `local` on Windows, against throwaway servers on 127.0.0.1. Run it with `py -3 tests\windows_transports.py`.
