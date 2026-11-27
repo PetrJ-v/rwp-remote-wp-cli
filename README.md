@@ -4,6 +4,31 @@ Runs real WP-CLI on a WordPress site that you can reach only by FTP. `rwp` uploa
 temporary PHP agent with a fresh key, sends it signed HTTPS requests, streams the
 output back, and deletes the agent when the task is done.
 
+## Install
+
+### With Claude Code (recommended)
+
+Get this folder onto the computer (clone the repo, or copy the whole folder with `.git`). Then tell the Claude Code agent, for example in VS Code:
+
+```
+Install rwp following <path to the rwp folder>/INSTALL.md
+```
+
+The agent asks where rwp should live, puts the folder there, runs the installer, checks it, and helps you bring over your sites. Passwords are never typed in chat: for sites with a password login, the agent asks you to run `rwp site add <name>` in the terminal yourself. [INSTALL.md](INSTALL.md) is the step list it follows.
+
+### By hand
+
+Put this folder anywhere you keep it and run its installer:
+
+```
+sh install/install.sh                                                  # macOS, Linux
+powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1   # Windows
+```
+
+It puts `rwp` in `~/.local/bin`, puts that folder on PATH and adds an rwp section to `~/.claude/CLAUDE.md`, so Claude Code knows the tool. It is safe to run again; after moving the folder, run it again from the new place. If it says PATH changed, open a new terminal (or restart VS Code).
+
+## Usage
+
 ```
 rwp site add                                  # asks step by step, then checks the login
 rwp site add client-live --url https://www.client.com \
@@ -17,7 +42,7 @@ rwp client-live up --write --ttl 30           # keep an agent up for a series of
 rwp client-live -- option get home
 rwp client-live down
 
-rwp client-live cleanup                       # done with the site: remove the cached wp-cli.phar too
+rwp client-live cleanup                       # done with the site: remove wp-cli.phar and leftover agents too
 
 rwp client-live ls wp-content/uploads         # files: no agent, straight over the transport
 rwp client-live get wp-config.php ./backup/   # download one file (or "-" for stdout)
@@ -36,7 +61,10 @@ With `-r`, a folder is copied **into** the target folder (default: the current f
 - Symlinks are skipped and listed. Empty folders are created.
 - Each file's size is checked after the transfer. Failures are listed and the exit code is 1. Over sftp, the tree is listed one level per connection.
 
-Between commands, only the downloaded `wp-cli.phar` stays on the server (if the host's own WP-CLI was unusable). It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. `cleanup` removes it, every rwp temp dir owned by the site user and the agent, so nothing from rwp is left.
+### What stays on the server
+- **The agent** (`rwp-<random>.php` in the site folder) is deleted after every command, or at `down`. If a run is cut off (lost connection, Ctrl+C, the laptop sleeps), it can stay behind. It is inert then: once it expires (15 min by default) it answers every request with 404 and deletes itself on the first hit. `cleanup` also finds such leftovers in the site folder and deletes them (over `sftp`, `ftp`/`ftps` and `local`; with `manual`, check the folder yourself).
+- **`wp-cli.phar`**, if the host's own WP-CLI was unusable. It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. Once it is 30 days old, the agent compares it with the official build's SHA-512 and downloads a new build if there is one.
+- `rwp NAME cleanup` removes all of it: the phar, every rwp temp dir owned by the site user, leftover agents and the current agent. Run it when you are done with a site.
 
 `--url` is the URL of the folder that holds `wp-load.php`, and `--remote-dir` is the same folder as seen over FTP.
 
@@ -49,7 +77,7 @@ Between commands, only the downloaded `wp-cli.phar` stays on the server (if the 
 Running `rwp site add NAME` again edits the site, with the current values offered as defaults. After saving, `site add` logs in and checks that `wp-load.php` is in the chosen folder.
 
 ## Windows
-- Needs Python 3.9+ from python.org (it installs the `py` launcher). Put this folder on `PATH` and run `rwp …`: `rwp.cmd` starts the client.
+- Needs Python 3.9+ from python.org (it installs the `py` launcher). `install\install.ps1` writes `rwp.cmd` (cmd, PowerShell) and `rwp` (Git Bash) to `%USERPROFILE%\.local\bin` and puts that folder on the user PATH. The folder path must be readable in cmd's code page (on English Windows: Latin letters only).
 - `sftp` uses the OpenSSH client that ships with Windows 10/11. Password login needs OpenSSH 8.4+ (`ssh -V`), because the password is passed through `SSH_ASKPASS_REQUIRE`. With an older version, use an SSH key or ssh-agent.
 - Passwords are kept in Windows Credential Manager. It is available only in a session with a password logon (a normal desktop session). In an SSH session that logged in with a key, saving a password fails; use an SSH key for the site there.
 - Output sent to a pipe or a file is UTF-8 (the console shows Unicode directly).
@@ -72,6 +100,7 @@ Use `--runner system|phar` to force one. If the host disables `proc_open`, the a
 
 ## Files
 - `rwp`: the client (Python 3.9+, standard library only).
+- `install/`: the installers (`install.sh` for macOS/Linux, `install.ps1` for Windows), `claude_section.py` that both use to add `claude-section.md` to `~/.claude/CLAUDE.md`. `INSTALL.md`: the steps an agent follows.
 - `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
 - `tests/windows_transports.py`: end-to-end test of the file commands over SFTP, FTP, FTPS and `local` on Windows, against throwaway servers on 127.0.0.1. Run it with `py -3 tests\windows_transports.py`.
 - `agent/rwp-agent.template.php`: the agent (PHP 7.4+).

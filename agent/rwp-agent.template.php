@@ -13,11 +13,18 @@
  * J (JSON) and X (exit code, last frame).
  *
  * This template is inert until `rwp` fills in the placeholders.
+ *
+ * Found this file on your site? It is a leftover of an interrupted rwp run. After its
+ * expiry time (RWP_EXPIRES, a Unix timestamp; 15 minutes by default) it does nothing,
+ * and it is safe to delete. `rwp <site> cleanup` removes such files.
  */
 
 const RWP_KEY     = '__RWP_KEY__';
 const RWP_EXPIRES = '__RWP_EXPIRES__';
 const RWP_MODE    = '__RWP_MODE__';
+
+const RWP_PHAR_URL     = 'https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar';
+const RWP_PHAR_MAX_AGE = 30 * 86400; // check the cached phar for a newer build after this many seconds
 
 function rwpNotFound()
 {
@@ -380,6 +387,11 @@ function rwpFindWp($runner, $allowDownload)
                 $phar = $real; // fall back to the host's old WP-CLI, run on the right PHP
                 $source = 'system wp + PHP ' . $mm;
             }
+        } elseif ($allowDownload && time() - (int) @filemtime($phar) > RWP_PHAR_MAX_AGE) {
+            $err = rwpRefreshPhar($phar);
+            if ($err) {
+                $notes[] = $err;
+            }
         }
     }
     [$vc, $ver, $verr] = rwpRun([$php, $phar, '--version'], false, 60);
@@ -441,11 +453,30 @@ function rwpFindPhpCli()
     return $fallback;
 }
 
+/**
+ * The cached phar is checked once it is older than RWP_PHAR_MAX_AGE: only the small
+ * .sha512 file is fetched, and the phar is downloaded again only if the official build
+ * changed. On success the file's time is reset, so the next check is a month away.
+ * If the check fails (no outbound HTTPS), the cached phar is kept and used.
+ */
+function rwpRefreshPhar($phar)
+{
+    $sum = rwpHttpGet(RWP_PHAR_URL . '.sha512');
+    if ($sum === null) {
+        return 'could not check for a newer wp-cli.phar; using the cached one';
+    }
+    if (hash_equals(strtolower(trim(strtok($sum, " \n"))), (string) @hash_file('sha512', $phar))) {
+        @touch($phar);
+        return null;
+    }
+    $err = rwpDownloadPhar($phar);
+    return $err ? $err . '; using the cached one' : null;
+}
+
 function rwpDownloadPhar($dest)
 {
-    $base = 'https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar';
-    $phar = rwpHttpGet($base);
-    $sum  = rwpHttpGet($base . '.sha512');
+    $phar = rwpHttpGet(RWP_PHAR_URL);
+    $sum  = rwpHttpGet(RWP_PHAR_URL . '.sha512');
     if ($phar === null || $sum === null) {
         return 'could not download wp-cli.phar (no outbound HTTPS?)';
     }

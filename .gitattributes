@@ -2,3 +2,5 @@
 *.cmd text eol=crlf
 rwp text eol=lf
 *.php text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf

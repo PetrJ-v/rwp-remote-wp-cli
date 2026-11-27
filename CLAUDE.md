@@ -10,6 +10,8 @@ Two files make up the whole tool:
 - `rwp`: the client. One Python 3.9+ script, **standard library only** (no dependencies, no packaging). Symlinked from `~/.local/bin/rwp`, so edits take effect right away.
 - `agent/rwp-agent.template.php`: the agent, PHP 7.4+. It must stay a single self-contained file that runs on cheap shared hosts.
 
+Installing on a new computer: `install/install.sh` (macOS/Linux) and `install/install.ps1` (Windows) put `rwp` in `~/.local/bin`, put it on PATH and call `install/claude_section.py`, which adds `install/claude-section.md` to `~/.claude/CLAUDE.md` between `<!-- rwp:begin -->`/`<!-- rwp:end -->` markers. `INSTALL.md` is the step list an agent follows. Keep both installers idempotent, and update `claude-section.md` when usage that agents rely on changes. On Windows the installer writes `rwp.cmd` in the OEM code page (cmd.exe reads batch files in it) and an `rwp` sh script for Git Bash that sets `MSYS_NO_PATHCONV=1`, so `/remote/paths` aren't turned into `C:/…`. Keep `install.ps1` ASCII (PowerShell 5.1 reads BOM-less files as ANSI) and don't put double quotes in arguments to native programs (5.1 drops them).
+
 ## Development
 
 There is no build step or linter. The only automated test is `tests/windows_transports.py`, an end-to-end check of the file commands and transports that runs on Windows only. It needs `pip install asyncssh pyftpdlib pyopenssl` and a password-logon session; see its docstring. Check other changes by hand:
@@ -44,9 +46,9 @@ To test sftp without a real server: run a throwaway `/usr/sbin/sshd -f <config>`
 
 **Wire protocol.** The request is a POST with a JSON body `{ts, nonce, action, ...}` and header `X-Rwp-Signature` = hex HMAC-SHA256(body, key). The agent answers anything invalid (bad signature, ts outside ±300 s, reused nonce, expired, unconfigured template) with a plain 404. The response is a stream of frames `<type><length>\n<bytes>`: `O` stdout, `E` stderr, `J` JSON, `X` exit code (always last). Changing the framing or the request fields means changing both files together.
 
-**Agent actions:** `ping` (cheap liveness check), `probe` (host capabilities + WP-CLI discovery), `wp` (run WP-CLI), `destroy` (delete self + state dir), `purge` (used by `cleanup`: remove every `rwp-*` temp dir owned by this user, including the cached `wp-cli.phar`, then self).
+**Agent actions:** `ping` (cheap liveness check), `probe` (host capabilities + WP-CLI discovery), `wp` (run WP-CLI), `destroy` (delete self + state dir), `purge` (used by `cleanup`: remove every `rwp-*` temp dir owned by this user, including the cached `wp-cli.phar`, then self). The client's `cleanup` then lists the site folder through the transport and deletes every `rwp-<12 hex>.php` left by interrupted runs (`_remove_stray_agents`; the exact name pattern is `AGENT_NAME`, so keep it in sync with `up()`).
 
-**Agent state** lives in `sys_get_temp_dir()/rwp-<hash>/`, outside the web root: nonce files and the cached `wp-cli.phar` (downloaded once and checked against its SHA-512).
+**Agent state** lives in `sys_get_temp_dir()/rwp-<hash>/`, outside the web root: nonce files and the cached `wp-cli.phar` (checked against its SHA-512). Once the cached phar is older than `RWP_PHAR_MAX_AGE` (30 days), `rwpRefreshPhar` fetches only the `.sha512`: same build → `touch`, new build → download; if the check fails, the cached phar is used.
 
 **Running WP-CLI** (`rwpFindWp`): `proc_open` with an argv array, never a shell. The runner is `system` (`wp` on PATH) or `phar` (a PHP CLI binary, preferring the site's PHP version, plus the cached phar). `--path=<agent dir>` is added unless the caller passed one.
 

@@ -43,6 +43,7 @@ import hmac
 import json
 import os
 import posixpath
+import re
 import secrets
 import shutil
 import ssl
@@ -1451,8 +1452,40 @@ def cleanup(site):
     log(site["name"], "cleanup removed: " + (", ".join(removed) or "nothing"))
     print("rwp: removed from the server temp dir: " + (", ".join(removed) or "nothing (already clean)"),
           file=sys.stderr)
+
+    # Agents left in the site folder by earlier runs that were cut off (lost connection,
+    # Ctrl+C, a laptop going to sleep). They are inert once expired, but a site admin
+    # finding an unknown PHP file has every reason to think the site was hacked.
+    stray = _remove_stray_agents(site)
+    if stray is None:
+        print(f"rwp: agent removed. The {site['transport']} transport can't list the site folder, so check it "
+              "for leftover rwp-*.php files from interrupted runs yourself.", file=sys.stderr)
+        return code
+    gone, left = stray
+    if gone:
+        log(site["name"], "cleanup removed stray agents: " + ", ".join(gone))
+        print("rwp: removed leftover agents from interrupted runs: " + ", ".join(gone), file=sys.stderr)
+    if left:
+        log(site["name"], "cleanup could not remove: " + ", ".join(left))
+        print("rwp: WARNING could not delete " + ", ".join(left) + " — delete by FTP", file=sys.stderr)
+        return code or 1
     print("rwp: agent removed. Nothing from rwp is left on the server.", file=sys.stderr)
     return code
+
+
+AGENT_NAME = re.compile(r"rwp-[0-9a-f]{12}\.php")  # what up() names an agent: rwp-<token_hex(6)>.php
+
+
+def _remove_stray_agents(site):
+    """Deletes every agent file in the site folder. Returns (removed, still_there),
+    or None if the transport can't list the folder (manual)."""
+    names = transport_list(site)
+    if names is None:
+        return None
+    gone, left = [], []
+    for n in sorted(n for n in names if AGENT_NAME.fullmatch(n)):
+        (left if transport_delete(site, n) else gone).append(n)
+    return gone, left
 
 
 def _print_probe(info):
