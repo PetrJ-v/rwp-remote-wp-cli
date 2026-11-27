@@ -7,6 +7,7 @@ signed HTTPS agent uploaded by FTP.
                                       --ftp-host --ftp-user --ftp-port --remote-dir
                                       --ssh-key --local-dir --http-user --insecure)
   rwp site list | show NAME | rm NAME
+  rwp guide                           rules for AI coding agents that use rwp (Markdown)
   rwp NAME probe                      check the host: proc_open, wp on PATH, PHP CLI
   rwp NAME [--write] [--runner R] -- <wp-cli args>
                                       one-shot: upload agent, run, delete agent
@@ -63,7 +64,9 @@ SITES = HOME / "sites.json"
 SESSIONS = HOME / "sessions"
 LOGS = HOME / "log"
 OUTBOX = HOME / "outbox"
-TEMPLATE = Path(os.environ.get("RWP_TEMPLATE", Path(__file__).resolve().parent / "agent" / "rwp-agent.template.php"))
+RWP_DIR = Path(__file__).resolve().parent
+TEMPLATE = Path(os.environ.get("RWP_TEMPLATE", RWP_DIR / "agent" / "rwp-agent.template.php"))
+GUIDE = RWP_DIR / "install" / "agent-guide.md"
 DEFAULT_TTL = 15  # minutes
 SECRET_STORE = {"darwin": "macOS Keychain", "win32": "Windows Credential Manager"}.get(
     sys.platform, "file ~/.config/rwp/secrets.json (plain text, mode 600)")
@@ -1234,6 +1237,8 @@ def cmd_site_add(rest, sites):
     name = name or _ask("Short name for this site, used in commands (e.g. client-live)")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
         raise RwpError("Name may contain only letters, digits, dot, dash and underscore")
+    if name in ("site", "guide", "help"):
+        raise RwpError(f"'{name}' is an rwp command; choose another name")
     old = sites.get(name, {})
     if old and interactive:
         print(f"'{name}' exists — editing it.\n")
@@ -1510,6 +1515,23 @@ def _print_probe(info):
     print("\n".join(lines), file=sys.stderr)
 
 
+def agent_guide():
+    """The rules for AI agents (install/agent-guide.md with this computer's details filled in).
+    `rwp guide` prints it; install/agent_section.py writes it into the agents' instruction files."""
+    if not GUIDE.exists():
+        raise RwpError(f"Agent guide not found: {GUIDE}")
+    if sys.platform == "win32":
+        shown = str(RWP_DIR)
+    else:
+        home = str(Path.home())
+        shown = "~" + str(RWP_DIR)[len(home):] if str(RWP_DIR).startswith(home + os.sep) else str(RWP_DIR)
+    store = {"darwin": "macOS Keychain (service `rwp`)",
+             "win32": "Windows Credential Manager (entries `rwp:<site>:…`)"}.get(
+        sys.platform, "file `~/.config/rwp/secrets.json` (plain text, mode 600)")
+    text = GUIDE.read_text(encoding="utf-8")
+    return text.replace("{RWP_DIR}", shown).replace("{SECRET_STORE}", store).strip() + "\n"
+
+
 def _utf8_pipes():
     """On Windows, output that isn't a console (a pipe or a file) would be cp1252 and crash on
     names like Cyrillic ones. Make it UTF-8; consoles already get Unicode from Python."""
@@ -1529,6 +1551,8 @@ def main(argv):
     try:
         if argv[0] == "site":
             return cmd_site(argv[1:])
+        if argv[0] == "guide":
+            sys.stdout.write(agent_guide()); return 0
         return cmd_target(argv[0], argv[1:])
     except RwpError as e:
         print(f"rwp: {e}", file=sys.stderr)

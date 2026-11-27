@@ -4,7 +4,11 @@
 #   1. checks python3 (3.9+) and sftp;
 #   2. links ~/.local/bin/rwp to this checkout;
 #   3. puts ~/.local/bin on PATH in the shell profile;
-#   4. adds (or refreshes) the rwp section in ~/.claude/CLAUDE.md.
+#   4. adds (or refreshes) the rwp section in the instruction files of the AI agents
+#      found here: Claude Code, Codex, Gemini CLI (see install/agent_section.py).
+#
+# Usage: sh install/install.sh [--agents claude,codex,gemini|all]
+#   --agents picks the agents explicitly, and creates their settings folder if needed.
 # Windows: use install.ps1 next to this file.
 set -eu
 
@@ -14,7 +18,7 @@ BIN="$HOME/.local/bin"
 say() { printf '%s\n' "$*"; }
 fail() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
-[ -f "$DIR/rwp" ] && [ -f "$DIR/install/claude_section.py" ] || fail "run this script from inside the rwp folder (install/install.sh)"
+[ -f "$DIR/rwp" ] && [ -f "$DIR/install/agent_section.py" ] || fail "run this script from inside the rwp folder (install/install.sh)"
 
 # --- 1. prerequisites ---------------------------------------------------------
 if [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
@@ -56,13 +60,13 @@ else
     say "ok: added ~/.local/bin to PATH in $PROFILE"
 fi
 
-# --- 4. ~/.claude/CLAUDE.md ----------------------------------------------------
-python3 "$DIR/install/claude_section.py" "$DIR" "$HOME/.claude/CLAUDE.md"
+# --- 4. AI agents ----------------------------------------------------------------
+python3 "$DIR/install/agent_section.py" "$DIR" "$@" || fail "could not update the AI agents' instruction files"
 
 # --- done ------------------------------------------------------------------------
 "$BIN/rwp" site list >/dev/null || fail "rwp was linked but does not run"
 say ""
-say "rwp is installed."
+say "rwp is installed. 'rwp guide' prints the rules for AI agents."
 if [ "$PATH_CHANGED" = 1 ]; then
     say "PATH changed: restart VS Code (or open a new terminal) so 'rwp' is found."
 fi

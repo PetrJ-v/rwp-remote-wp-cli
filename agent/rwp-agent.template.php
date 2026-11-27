@@ -17,6 +17,7 @@
  * Found this file on your site? It is a leftover of an interrupted rwp run. After its
  * expiry time (RWP_EXPIRES, a Unix timestamp; 15 minutes by default) it does nothing,
  * and it is safe to delete. `rwp <site> cleanup` removes such files.
+ * Project: https://github.com/PetrJ-v/rwp-remote-wp-cli
  */
 
 const RWP_KEY     = '__RWP_KEY__';

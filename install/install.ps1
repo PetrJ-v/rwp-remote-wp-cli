@@ -5,10 +5,14 @@
 #        rwp.cmd  for cmd.exe and PowerShell,
 #        rwp      for Git Bash (the shell Claude Code uses on Windows);
 #   3. puts that folder on the user PATH (no admin rights needed);
-#   4. adds (or refreshes) the rwp section in %USERPROFILE%\.claude\CLAUDE.md.
-# Run:  powershell -NoProfile -ExecutionPolicy Bypass -File <rwp folder>\install\install.ps1
+#   4. adds (or refreshes) the rwp section in the instruction files of the AI agents
+#      found here: Claude Code, Codex, Gemini CLI (see install\agent_section.py).
+# Run:  powershell -NoProfile -ExecutionPolicy Bypass -File <rwp folder>\install\install.ps1 [-Agents claude,codex,gemini|all]
+#   -Agents picks the agents explicitly, and creates their settings folder if needed.
 # macOS/Linux: use install.sh next to this file.
 # Keep this file ASCII: Windows PowerShell 5.1 reads BOM-less files in the ANSI code page.
+
+param([string]$Agents = '')
 
 $ErrorActionPreference = 'Stop'
 $Dir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -29,7 +33,7 @@ function Invoke-Native([string]$exe, [string[]]$a) {
     } finally { $ErrorActionPreference = $old }
 }
 
-if (-not (Test-Path (Join-Path $Dir 'rwp')) -or -not (Test-Path (Join-Path $Dir 'install\claude_section.py'))) {
+if (-not (Test-Path (Join-Path $Dir 'rwp')) -or -not (Test-Path (Join-Path $Dir 'install\agent_section.py'))) {
     Fail 'run this script from inside the rwp folder (install\install.ps1)'
 }
 if ($Dir -match '[%"]') { Fail "the rwp folder path must not contain % or double quotes: $Dir" }
@@ -130,15 +134,17 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wP
 }
 $key.Close()
 
-# --- 4. CLAUDE.md --------------------------------------------------------------------
-$r = Invoke-Native $Py.Exe ($Py.Pre + @((Join-Path $Dir 'install\claude_section.py'), $Dir, (Join-Path $HOME '.claude\CLAUDE.md')))
-if ($r.Code -ne 0) { Fail "could not update CLAUDE.md:`n$($r.Out)" }
+# --- 4. AI agents -------------------------------------------------------------------
+$sectionArgs = @((Join-Path $Dir 'install\agent_section.py'), $Dir)
+if ($Agents) { $sectionArgs += @('--agents', $Agents) }
+$r = Invoke-Native $Py.Exe ($Py.Pre + $sectionArgs)
+if ($r.Code -ne 0) { Fail "could not update the AI agents' instruction files:`n$($r.Out)" }
 Say $r.Out
 
 # --- done ----------------------------------------------------------------------------
 $r = Invoke-Native (Join-Path $Bin 'rwp.cmd') @('site', 'list')
 if ($r.Code -ne 0) { Fail "rwp was installed but does not run:`n$($r.Out)" }
 Say ''
-Say 'rwp is installed.'
+Say 'rwp is installed. "rwp guide" prints the rules for AI agents.'
 if ($PathChanged) { Say 'PATH changed: restart VS Code (or open a new terminal) so "rwp" is found.' }
 exit 0

@@ -23,15 +23,17 @@ What the host needs: PHP 7.4+ with `proc_open` allowed, a PHP CLI binary (or `wp
 
 ## Install
 
-### With Claude Code (recommended)
+### With an AI agent (recommended)
 
-Get this folder onto the computer (clone the repo, or copy the whole folder with `.git`). Then tell the Claude Code agent, for example in VS Code:
+Get this folder onto the computer (`git clone https://github.com/PetrJ-v/rwp-remote-wp-cli.git`, or copy the whole folder with `.git`). Then tell your AI coding agent (Claude Code, Codex, Gemini CLI, Cursor, Copilot, …):
 
 ```
 Install rwp following <path to the rwp folder>/INSTALL.md
 ```
 
 The agent asks where rwp should live, puts the folder there, runs the installer, checks it, and helps you bring over your sites. Passwords are never typed in chat: for sites with a password login, the agent asks you to run `rwp site add <name>` in the terminal yourself. [INSTALL.md](INSTALL.md) is the step list it follows.
+
+rwp is a plain command-line tool, so it works with any agent that can run shell commands. `rwp guide` prints the rules an agent needs (read-only by default, no passwords in chat, `cleanup` at the end). The installer writes them into the global instruction file of each agent it finds: Claude Code (`~/.claude/CLAUDE.md`), Codex (`~/.codex/AGENTS.md`) and Gemini CLI (`~/.gemini/GEMINI.md`). For other agents, add one line to their global rules: *For WordPress sites without SSH, use the `rwp` command. Run `rwp guide` first and follow it.*
 
 ### By hand
 
@@ -42,14 +44,32 @@ sh install/install.sh                                                  # macOS, 
 powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1   # Windows
 ```
 
-It puts `rwp` in `~/.local/bin`, puts that folder on PATH and adds an rwp section to `~/.claude/CLAUDE.md`, so Claude Code knows the tool. It is safe to run again; after moving the folder, run it again from the new place. If it says PATH changed, open a new terminal (or restart VS Code).
+It puts `rwp` in `~/.local/bin`, puts that folder on PATH and adds the rwp section for the AI agents it finds (pick them yourself with `--agents claude,codex,gemini` or `all`; on Windows `-Agents`). It is safe to run again; after moving the folder, run it again from the new place. If it says PATH changed, open a new terminal (or restart VS Code).
+
+## Quick start
+
+> [!TIP]
+> **One command is all the setup you need:**
+>
+> ```
+> rwp site add
+> ```
+>
+> It asks for the site's address and SFTP/FTP login step by step, then checks that it can log in and find WordPress.
+
+Then run WP-CLI on the site, using the short name you gave it:
+
+```
+rwp mysite -- plugin list
+```
+
+That's it. Everything below is reference.
 
 ## Usage
 
 ```
-rwp site add                                  # asks step by step, then checks the login
 rwp site add client-live --url https://www.example.com \
-    --ftp-host sftp.example.com --ftp-user deploy --remote-dir public_html  # same, as options (sftp is the default)
+    --ftp-host sftp.example.com --ftp-user deploy --remote-dir public_html  # site add without questions (sftp is the default)
 rwp client-live probe                         # what the host allows
 rwp client-live -- plugin list                # one-shot: upload → run → delete
 rwp client-live --write -- cache flush        # writes need --write
@@ -121,7 +141,7 @@ Known limits and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 - `rwp`: the client (Python 3.9+, standard library only).
 - `LICENSE`: MIT. `SECURITY.md`: what the agent protects against, known limits, reporting. `CONTRIBUTING.md`: rules and how to check a change.
 - `.github/workflows/checks.yml`: GitHub Actions checks (syntax, installers on macOS/Linux/Windows, the Windows end-to-end test).
-- `install/`: the installers (`install.sh` for macOS/Linux, `install.ps1` for Windows), `claude_section.py` that both use to add `claude-section.md` to `~/.claude/CLAUDE.md`. `INSTALL.md`: the steps an agent follows.
+- `install/`: the installers (`install.sh` for macOS/Linux, `install.ps1` for Windows), `agent-guide.md` (the rules `rwp guide` prints) and `agent_section.py`, which both installers use to write those rules into the agents' instruction files. `INSTALL.md`: the steps an agent follows.
 - `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
 - `tests/windows_transports.py`: end-to-end test of the file commands over SFTP, FTP, FTPS and `local` on Windows, against throwaway servers on 127.0.0.1. Run it with `py -3 tests\windows_transports.py`.
 - `agent/rwp-agent.template.php`: the agent (PHP 7.4+).

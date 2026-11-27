@@ -22,7 +22,7 @@ jobs:
         run: |
           python3 - <<'EOF'
           import ast, sys
-          files = ["rwp", "install/claude_section.py", "tests/windows_transports.py"]
+          files = ["rwp", "install/agent_section.py", "tests/windows_transports.py"]
           for f in files:
               ast.parse(open(f, encoding="utf-8").read(), f, feature_version=(3, 9))
               print("ok:", f)
@@ -55,12 +55,18 @@ jobs:
         run: |
           export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
           mkdir -p "$HOME"
-          sh install/install.sh
-          sh install/install.sh | tee second.log
-          grep -q "already up to date" second.log
-          test "$(grep -c 'rwp:begin' "$HOME/.claude/CLAUDE.md")" = 1
+          sh install/install.sh | tee first.log
+          grep -q "no AI agent settings found" first.log     # nothing created for absent agents
+          test ! -e "$HOME/.claude"
+          sh install/install.sh --agents all
+          sh install/install.sh --agents all | tee second.log
+          test "$(grep -c 'already up to date' second.log)" = 3
+          for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/GEMINI.md; do
+            test "$(grep -c 'rwp:begin' "$HOME/$f")" = 1
+          done
           test -L "$HOME/.local/bin/rwp"
           "$HOME/.local/bin/rwp" site list
+          "$HOME/.local/bin/rwp" guide | grep -q '^## WP-CLI on WordPress sites without SSH' 
 
   install-windows:
     name: install.ps1 on Windows (cmd, PowerShell, Git Bash)
@@ -70,14 +76,16 @@ jobs:
       - name: Install twice with Windows PowerShell 5.1
         shell: powershell
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Agents all
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $second = powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1
+          $second = powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Agents all
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $second
-          if (-not ($second -match 'already up to date')) { throw 'second run changed CLAUDE.md' }
-          $n = @(Select-String -Path "$HOME\.claude\CLAUDE.md" -Pattern 'rwp:begin').Count
-          if ($n -ne 1) { throw "expected one rwp section, found $n" }
+          if (@($second -match 'already up to date').Count -ne 3) { throw 'second run changed an instruction file' }
+          foreach ($f in '.claude\CLAUDE.md', '.codex\AGENTS.md', '.gemini\GEMINI.md') {
+            $n = @(Select-String -Path "$HOME\$f" -Pattern 'rwp:begin').Count
+            if ($n -ne 1) { throw "expected one rwp section in $f, found $n" }
+          }
           # Later steps don't re-read the user PATH from the registry; hand it over.
           # (.NET, not Out-File: PowerShell 5.1 would start the file with a UTF-8 BOM.)
           [IO.File]::AppendAllText($env:GITHUB_PATH, "$HOME\.local\bin`n")
@@ -95,6 +103,7 @@ jobs:
         shell: powershell
         run: |
           rwp site list; if ($LASTEXITCODE) { exit 1 }
+          if (-not ((rwp guide) -match '^## WP-CLI on WordPress sites')) { throw 'rwp guide' }
           if ((Get-Command rwp).Source -notlike '*rwp.cmd') { throw 'PowerShell picked the wrong launcher' }
 
       - name: rwp from Git Bash (the shell Claude Code uses)
