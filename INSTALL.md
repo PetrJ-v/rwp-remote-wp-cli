@@ -50,7 +50,7 @@ Ask the user whether they want to bring over sites from another computer.
 
 - **Copy from the old computer:** the user copies `~/.config/rwp/sites.json` from the old computer to the same path here. Only that file; `sessions/`, `log/` and `outbox/` are not needed. Passwords are not in that file (they are in the old computer's Keychain), so each site with a password login needs it entered again.
 - **Password logins:** never ask for a password in chat, and don't run `rwp site add` yourself for them: your shell has no terminal, so it stops with "Missing value". Tell the user to open the VS Code terminal (Ctrl+`) and run `rwp site add <name>` there. Enter keeps the saved values; only the password has to be typed.
-- **SSH key logins:** you can add them yourself with options, e.g. `rwp site add client-live --url https://www.client.com --ftp-host sftp.client.com --ftp-user deploy --remote-dir public_html --ssh-key ~/.ssh/id_ed25519`. The key file (and `~/.ssh/config`, if it uses host aliases) must already be on this computer.
+- **SSH key logins:** you can add them yourself with options, e.g. `rwp site add client-live --url https://www.example.com --ftp-host sftp.example.com --ftp-user deploy --remote-dir public_html --ssh-key ~/.ssh/id_ed25519`. The key file (and `~/.ssh/config`, if it uses host aliases) must already be on this computer.
 - After adding a site, `rwp <name> probe` checks it end to end. Finish with `rwp <name> cleanup`.
 
 ## 6. Permissions

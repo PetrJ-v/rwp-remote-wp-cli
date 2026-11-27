@@ -14,7 +14,7 @@ Installing on a new computer: `install/install.sh` (macOS/Linux) and `install/in
 
 ## Development
 
-There is no build step or linter. The only automated test is `tests/windows_transports.py`, an end-to-end check of the file commands and transports that runs on Windows only. It needs `pip install asyncssh pyftpdlib pyopenssl` and a password-logon session; see its docstring. Check other changes by hand:
+There is no build step or linter. GitHub Actions (`.github/workflows/checks.yml`) checks the Python 3.9 grammar of the client, `php -l` of the agent on PHP 7.4 and 8.4, both installers (macOS, Linux, Windows with cmd/PowerShell/Git Bash) and runs `tests/windows_transports.py` (marked `continue-on-error` until it is confirmed to pass on GitHub's runners). `CONTRIBUTING.md` is the human version of the rules here; keep the two in step. The end-to-end test `tests/windows_transports.py` checks the file commands and transports and runs on Windows only. It needs `pip install asyncssh pyftpdlib pyopenssl` and a password-logon session; see its docstring. Check other changes by hand:
 
 ```
 python3 -m py_compile rwp                     # syntax check the client

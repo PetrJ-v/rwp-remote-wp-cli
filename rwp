@@ -1238,7 +1238,7 @@ def cmd_site_add(rest, sites):
     if old and interactive:
         print(f"'{name}' exists — editing it.\n")
 
-    url = opts.get("url") or _ask("Site URL — where WordPress lives (e.g. https://www.client.com)", old.get("url"))
+    url = opts.get("url") or _ask("Site URL — where WordPress lives (e.g. https://www.example.com)", old.get("url"))
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
     # Local dev domains use self-signed certificates.

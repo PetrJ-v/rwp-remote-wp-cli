@@ -1,0 +1,128 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax:
+    name: Syntax (Python 3.9 grammar, PHP 7.4 and 8.4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The client must run on Python 3.9. ast.parse with feature_version rejects newer
+      # syntax (match, except*, …) on any current Python, so no 3.9 runner is needed.
+      - name: Python files parse as Python 3.9
+        run: |
+          python3 - <<'EOF'
+          import ast, sys
+          files = ["rwp", "install/claude_section.py", "tests/windows_transports.py"]
+          for f in files:
+              ast.parse(open(f, encoding="utf-8").read(), f, feature_version=(3, 9))
+              print("ok:", f)
+          EOF
+
+      - name: Agent passes php -l on PHP 7.4 and 8.4
+        run: |
+          for v in 7.4 8.4; do
+            docker run --rm -v "$PWD/agent:/agent:ro" "php:$v-cli" php -l /agent/rwp-agent.template.php
+          done
+
+      - name: Installers parse; install.ps1 is ASCII
+        run: |
+          sh -n install/install.sh
+          # Windows PowerShell 5.1 reads a BOM-less file in the ANSI code page.
+          if LC_ALL=C grep -n '[^ -~]' install/install.ps1; then
+            echo "install.ps1 must be ASCII"; exit 1
+          fi
+
+  install-unix:
+    name: install.sh on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install twice into a throwaway home, check the result
+        run: |
+          export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
+          mkdir -p "$HOME"
+          sh install/install.sh
+          sh install/install.sh | tee second.log
+          grep -q "already up to date" second.log
+          test "$(grep -c 'rwp:begin' "$HOME/.claude/CLAUDE.md")" = 1
+          test -L "$HOME/.local/bin/rwp"
+          "$HOME/.local/bin/rwp" site list
+
+  install-windows:
+    name: install.ps1 on Windows (cmd, PowerShell, Git Bash)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install twice with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $second = powershell -NoProfile -ExecutionPolicy Bypass -File install\install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $second
+          if (-not ($second -match 'already up to date')) { throw 'second run changed CLAUDE.md' }
+          $n = @(Select-String -Path "$HOME\.claude\CLAUDE.md" -Pattern 'rwp:begin').Count
+          if ($n -ne 1) { throw "expected one rwp section, found $n" }
+          # Later steps don't re-read the user PATH from the registry; hand it over.
+          # (.NET, not Out-File: PowerShell 5.1 would start the file with a UTF-8 BOM.)
+          [IO.File]::AppendAllText($env:GITHUB_PATH, "$HOME\.local\bin`n")
+
+      - name: rwp from cmd.exe
+        shell: cmd
+        run: |
+          call rwp site list || exit /b 1
+          call rwp nosuch probe
+          if not %errorlevel%==2 exit /b 1
+          rem The step's result is the last exit code, which is still 2 from the line above.
+          exit /b 0
+
+      - name: rwp from PowerShell
+        shell: powershell
+        run: |
+          rwp site list; if ($LASTEXITCODE) { exit 1 }
+          if ((Get-Command rwp).Source -notlike '*rwp.cmd') { throw 'PowerShell picked the wrong launcher' }
+
+      - name: rwp from Git Bash (the shell Claude Code uses)
+        shell: bash
+        run: |
+          command -v rwp
+          rwp site list
+          set +e
+          out=$(rwp site show /public_html 2>&1); code=$?
+          set -e
+          echo "$out"
+          test "$code" = 2
+          # The launcher turns off MSYS path conversion: "/public_html" must arrive as is.
+          echo "$out" | grep -q "'/public_html'"
+
+  windows-transports:
+    name: Windows end-to-end test (SFTP, FTP, FTPS, local)
+    runs-on: windows-latest
+    # Not yet confirmed on GitHub's runners: the test stores passwords in Credential
+    # Manager, which fails in a logon session without a password (error 1312). Remove
+    # continue-on-error once it has passed here.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test dependencies
+        run: python -m pip install asyncssh pyftpdlib pyopenssl
+      - name: Run tests/windows_transports.py
+        run: python tests\windows_transports.py
