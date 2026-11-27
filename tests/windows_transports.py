@@ -36,6 +36,12 @@ import time
 if sys.platform != "win32":
     sys.exit("This test is for Windows.")
 
+# The test's own report has non-ASCII text (→, Cyrillic names). When its output goes to a
+# pipe in cp1252 (GitHub Actions, a redirect), print() would crash. Only this process is
+# switched: the rwp children still run without PYTHONIOENCODING/PYTHONUTF8 (child_env).
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RWP = os.path.join(REPO, "rwp")
 RWP_CMD = os.path.join(REPO, "rwp.cmd")

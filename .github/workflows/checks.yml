@@ -14,7 +14,7 @@ jobs:
     name: Syntax (Python 3.9 grammar, PHP 7.4 and 8.4)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The client must run on Python 3.9. ast.parse with feature_version rejects newer
       # syntax (match, except*, …) on any current Python, so no 3.9 runner is needed.
@@ -50,7 +50,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install twice into a throwaway home, check the result
         run: |
           export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash
@@ -66,7 +66,7 @@ jobs:
     name: install.ps1 on Windows (cmd, PowerShell, Git Bash)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install twice with Windows PowerShell 5.1
         shell: powershell
         run: |
@@ -118,8 +118,8 @@ jobs:
     # continue-on-error once it has passed here.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Test dependencies
