@@ -101,11 +101,14 @@ With `-r`, a folder is copied **into** the target folder (default: the current f
 - Each file's size is checked after the transfer. Failures are listed and the exit code is 1. Over sftp, the tree is listed one level per connection.
 
 ### What stays on the server
-- **The agent** (`rwp-<random>.php` in the site folder) is deleted after every command, or at `down`. If a run is cut off (lost connection, Ctrl+C, the laptop sleeps), it can stay behind. It is inert then: once it expires (15 min by default) it answers every request with 404 and deletes itself on the first hit. `cleanup` also finds such leftovers in the site folder and deletes them (over `sftp`, `ftp`/`ftps` and `local`; with `manual`, check the folder yourself).
+- **The agent** (`rwp-<random>.php` in the site folder, or in `wp-content`; see below) is deleted after every command, or at `down`. If a run is cut off (lost connection, Ctrl+C, the laptop sleeps), it can stay behind. It is inert then: once it expires (15 min by default) it answers every request with 404 and deletes itself on the first hit. `cleanup` also finds such leftovers in the site folder and in `wp-content` and deletes them (over `sftp`, `ftp`/`ftps` and `local`; with `manual`, check the folder yourself).
 - **`wp-cli.phar`**, if the host's own WP-CLI was unusable. It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. Once it is 30 days old, the agent compares it with the official build's SHA-512 and downloads a new build if there is one.
 - `rwp NAME cleanup` removes all of it: the phar, every rwp temp dir owned by the site user, leftover agents and the current agent. Run it when you are done with a site.
 
 `--url` is the URL of the folder that holds `wp-load.php`, and `--remote-dir` is the same folder as seen over FTP.
+
+### When the WordPress root is not writable
+Some hosts make the WordPress root owned by root and leave only `wp-content` writable by the site user. Then the upload to the root fails, and rwp uploads the agent to `wp-content/` instead. The agent finds WordPress one folder up, so WP-CLI works as usual. rwp saves the folder as the site's `agent_dir` and goes straight there next time. To set it yourself, run `rwp site add NAME --agent-dir wp-content`; to go back to the root, run `--agent-dir ""`. It must be a folder directly inside the WordPress root that runs PHP from the web.
 
 ## Transports
 - `ftp` / `ftps` upload and delete automatically. The password is stored in the macOS Keychain (service `rwp`), in Windows Credential Manager (entries `rwp:<site>:…`), or on other systems in `~/.config/rwp/secrets.json` (plain text, mode 600).

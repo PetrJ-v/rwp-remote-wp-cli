@@ -93,7 +93,7 @@ if ($rwpAction === 'destroy') {
 
 if ($rwpAction === 'ping') {
     // Cheap liveness check after upload: no WP-CLI discovery, no downloads.
-    rwpFrame('J', json_encode(['mode' => RWP_MODE, 'wp_root' => is_file(__DIR__ . '/wp-load.php')]));
+    rwpFrame('J', json_encode(['mode' => RWP_MODE, 'wp_root' => rwpWpRoot() !== false]));
     rwpFrame('X', '0');
     exit;
 }
@@ -126,7 +126,7 @@ if ($rwpAction === 'probe') {
         'sapi'        => PHP_SAPI,
         'user'        => rwpUser(),
         'home'        => rwpHome(),
-        'wp_root'     => is_file(__DIR__ . '/wp-load.php') ? __DIR__ : false,
+        'wp_root'     => rwpWpRoot(),
         'proc_open'   => rwpCanExec(),
         'disabled'    => ini_get('disable_functions'),
         'state_dir'   => $rwpState,
@@ -161,7 +161,7 @@ if ($rwpAction === 'wp') {
             $hasPath = true;
         }
     }
-    $cmd = array_merge($found['cmd'], $args, $hasPath ? [] : ['--path=' . __DIR__]);
+    $cmd = array_merge($found['cmd'], $args, $hasPath ? [] : ['--path=' . (rwpWpRoot() ?: __DIR__)]);
     $code = rwpRun($cmd, true);
     rwpFrame('X', (string) $code);
     exit;
@@ -170,6 +170,21 @@ if ($rwpAction === 'wp') {
 rwpFail('Unknown action');
 
 // ---------------------------------------------------------------------------
+
+/**
+ * The WordPress root: the agent's own folder, or the folder above it. rwp uploads the
+ * agent into a subfolder such as wp-content when the root itself is not writable
+ * (for example a root owned by root, with only wp-content owned by the site user).
+ */
+function rwpWpRoot()
+{
+    foreach ([__DIR__, dirname(__DIR__)] as $dir) {
+        if (is_file($dir . '/wp-load.php')) {
+            return $dir;
+        }
+    }
+    return false;
+}
 
 function rwpFrame($type, $data)
 {
@@ -266,7 +281,7 @@ function rwpEnv()
  */
 function rwpRun(array $cmd, $stream, $timeout = 0)
 {
-    $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, __DIR__, rwpEnv());
+    $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, rwpWpRoot() ?: __DIR__, rwpEnv());
     if (!is_resource($proc)) {
         return $stream ? 127 : [127, '', 'could not start ' . $cmd[0]];
     }
