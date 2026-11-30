@@ -340,9 +340,9 @@ def _sftp_err(text):
     return "\n".join(ln for ln in text.strip().splitlines() if not ln.startswith("Connected to ")).strip()
 
 
-def _sftp_names(site, before=()):
-    """Runs optional commands, then lists the remote dir — all in one SFTP session."""
-    ok, out, err = _sftp(site, list(before) + ["ls -1a"])
+def _sftp_names(site, before=(), folder=""):
+    """Runs optional commands, then lists the remote dir (or a folder in it) — all in one SFTP session."""
+    ok, out, err = _sftp(site, list(before) + ["ls -1a" + (f' "{_sftp_q(folder)}"' if folder else "")])
     lines = out.splitlines()
     marks = [i for i, ln in enumerate(lines) if ln.startswith("sftp> ls -1a")]
     if not marks:
@@ -351,37 +351,40 @@ def _sftp_names(site, before=()):
             if ln.strip() and not ln.startswith("sftp>")]
 
 
-def transport_list(site):
-    """File names in the remote dir — used to validate a new site (wp-load.php must be there)."""
+def transport_list(site, folder=""):
+    """File names in the remote dir, or in a folder inside it. Used to validate a new site
+    (wp-load.php must be there) and to find leftover agents."""
     t = site["transport"]
     if t in ("ftp", "ftps"):
         ftp = _ftp(site)
         try:
-            return [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+            return [n.rsplit("/", 1)[-1] for n in (ftp.nlst(folder) if folder else ftp.nlst())]
         finally:
             ftp.quit()
     if t == "sftp":
-        return _sftp_names(site)
+        return _sftp_names(site, folder=folder)
     if t == "local":
-        return os.listdir(site["local_dir"])
+        return os.listdir(Path(site["local_dir"]) / folder)
     return None
 
 
 def transport_put(site, filename, content):
+    """Uploads the agent. filename is relative to the site folder: rwp-x.php or wp-content/rwp-x.php."""
     t = site["transport"]
+    folder, _, base = filename.rpartition("/")
     if t == "sftp":
         tmpdir = tempfile.mkdtemp(prefix="rwp-")
         try:
-            src = os.path.join(tmpdir, filename)
+            src = os.path.join(tmpdir, base)
             fd = os.open(src, os.O_WRONLY | os.O_CREAT, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(content.encode("utf-8"))
             # Forward slashes: sftp treats a backslash in a quoted path as an escape (Windows paths).
             names = _sftp_names(site, before=[f'put "{Path(src).as_posix()}" "{filename}"',
-                                              f'chmod 644 "{filename}"'])
+                                              f'chmod 644 "{filename}"'], folder=folder)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-        if filename not in names:
+        if base not in names:
             raise RwpError("SFTP upload failed (file not present after put)")
     elif t in ("ftp", "ftps"):
         import io
@@ -400,9 +403,10 @@ def transport_put(site, filename, content):
         os.chmod(dest, 0o644)
     elif t == "manual":
         d = OUTBOX / site["name"]
-        d.mkdir(parents=True, exist_ok=True)
+        (d / filename).parent.mkdir(parents=True, exist_ok=True)
         (d / filename).write_bytes(content.encode("utf-8"))
-        print(f"Upload this file to the WordPress root of {site['url']}:\n  {d / filename}", file=sys.stderr)
+        where = f"the {folder} folder of the WordPress root" if folder else "the WordPress root"
+        print(f"Upload this file to {where} of {site['url']}:\n  {d / filename}", file=sys.stderr)
         input("Press Enter once it is uploaded… ")
     else:
         raise RwpError(f"Unknown transport {t}")
@@ -412,8 +416,9 @@ def transport_delete(site, filename):
     """Deletes the agent file (if still there) and verifies it in the same connection.
     Returns True if it is STILL present, False if gone, None if unknown."""
     t = site["transport"]
+    folder, _, base = filename.rpartition("/")
     if t == "sftp":
-        return filename in _sftp_names(site, before=[f'-rm "{filename}"'])
+        return base in _sftp_names(site, before=[f'-rm "{filename}"'], folder=folder)
     if t in ("ftp", "ftps"):
         ftp = _ftp(site)
         try:
@@ -422,7 +427,7 @@ def transport_delete(site, filename):
             except ftplib.error_perm:
                 pass  # already gone (the agent deleted itself)
             try:
-                return filename in [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+                return base in [n.rsplit("/", 1)[-1] for n in (ftp.nlst(folder) if folder else ftp.nlst())]
             except ftplib.Error:
                 return None
         finally:
@@ -1130,20 +1135,63 @@ def up(site, write=False, ttl=DEFAULT_TTL, quiet=False):
         if php.count(ph) != 1:
             raise RwpError(f"Template placeholder {ph} missing or duplicated")
         php = php.replace(ph, val)
-    sess = {"site": site["name"], "file": filename, "url": site["url"].rstrip("/") + "/" + filename,
-            "key": key, "expires": expires, "mode": mode}
-    # Save the session before uploading, so `rwp NAME down` can always clean up.
-    _write_private(_session_path(site["name"]), json.dumps(sess))
     if not quiet:
         print(f"rwp: uploading agent ({mode}, {ttl} min) via {site['transport']}…", file=sys.stderr)
-    try:
-        transport_put(site, filename, php)
-        _, info = call(site, sess, "ping", out=open(os.devnull, "wb"))
-    except BaseException:
-        down(site, sess, quiet=True)
-        raise
-    log(site["name"], f"up {mode} {filename}")
-    return sess, (info[0] if info else {})
+    folders = _agent_folders(site)
+    for n, folder in enumerate(folders):
+        rel = f"{folder}/{filename}" if folder else filename
+        sess = {"site": site["name"], "file": rel, "url": site["url"].rstrip("/") + "/" + rel,
+                "key": key, "expires": expires, "mode": mode}
+        # Save the session before uploading, so `rwp NAME down` can always clean up.
+        _write_private(_session_path(site["name"]), json.dumps(sess))
+        try:
+            transport_put(site, rel, php)
+        except (RwpError, ftplib.error_perm, OSError) as e:  # no permission to write there
+            down(site, sess, quiet=True)
+            if n + 1 == len(folders):
+                raise
+            print(f"rwp: {e} in {folder or 'the site folder'}; trying {folders[n + 1]}/ instead", file=sys.stderr)
+            continue
+        except BaseException:
+            down(site, sess, quiet=True)
+            raise
+        try:
+            _, info = call(site, sess, "ping", out=open(os.devnull, "wb"))
+        except BaseException:
+            down(site, sess, quiet=True)
+            raise
+        if folder and not site.get("agent_dir"):
+            _remember_agent_dir(site, folder)
+        log(site["name"], f"up {mode} {rel}")
+        return sess, (info[0] if info else {})
+
+
+# Where the agent may go when the WordPress root itself is not writable. The agent looks
+# for wp-load.php in its own folder and in the one above, so it must be a direct subfolder.
+FALLBACK_AGENT_DIR = "wp-content"
+
+
+def _agent_folders(site):
+    """Folders to try for the agent, relative to the site folder ("" = the folder itself)."""
+    if site.get("agent_dir"):
+        return [site["agent_dir"]]
+    if site["transport"] == "manual":
+        return [""]
+    return ["", FALLBACK_AGENT_DIR]
+
+
+def _remember_agent_dir(site, folder):
+    sites = load_sites()
+    if site["name"] in sites:
+        sites[site["name"]]["agent_dir"] = folder
+        save_sites(sites)
+    site["agent_dir"] = folder
+    print(f"rwp: the site folder is not writable, so the agent runs from {folder}/. "
+          f"Saved for next time (change with: rwp site add {site['name']} --agent-dir …)", file=sys.stderr)
+
+
+def _valid_agent_dir(d):
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", d)) and d not in (".", "..")
 
 
 def down(site, sess=None, quiet=False):
@@ -1229,7 +1277,7 @@ def cmd_site_add(rest, sites):
     name = rest[0] if rest and not rest[0].startswith("--") else None
     opts = _parse_opts(rest[1:] if name else rest, {
         "--url": 1, "--transport": 1, "--ftp-host": 1, "--ftp-user": 1, "--ftp-port": 1, "--remote-dir": 1,
-        "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0})
+        "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0, "--agent-dir": 1})
     interactive = _is_terminal(sys.stdin)
     if interactive:
         print("Adding a site for rwp. Press Enter to accept the value in [brackets].\n")
@@ -1335,6 +1383,14 @@ def cmd_site_add(rest, sites):
                   required=not have, secret=True)
         if pw:
             secret_set(f"{name}:http", pw)
+
+    # Subfolder of the WordPress root for the agent, when the root is not writable
+    # (found and saved automatically on first use; an empty value clears it).
+    agent_dir = opts.get("agent_dir", old.get("agent_dir", "")).strip("/")
+    if agent_dir:
+        if not _valid_agent_dir(agent_dir):
+            raise RwpError("--agent-dir must be one folder directly inside the WordPress root, e.g. wp-content")
+        site["agent_dir"] = agent_dir
 
     sites[name] = site
     save_sites(sites)
@@ -1487,8 +1543,15 @@ def _remove_stray_agents(site):
     names = transport_list(site)
     if names is None:
         return None
+    found = [n for n in names if AGENT_NAME.fullmatch(n)]
+    for folder in dict.fromkeys(f for f in _agent_folders(site) + [FALLBACK_AGENT_DIR] if f):
+        try:
+            sub = transport_list(site, folder)
+        except (RwpError, ftplib.Error, OSError):
+            continue  # no such folder
+        found += [f"{folder}/{n}" for n in sub or () if AGENT_NAME.fullmatch(n)]
     gone, left = [], []
-    for n in sorted(n for n in names if AGENT_NAME.fullmatch(n)):
+    for n in sorted(found):
         (left if transport_delete(site, n) else gone).append(n)
     return gone, left
 
