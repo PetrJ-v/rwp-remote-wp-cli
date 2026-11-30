@@ -1,5 +1,7 @@
 # rwp — remote WP-CLI without SSH
 
+[![checks](https://github.com/PetrJ-v/rwp-remote-wp-cli/actions/workflows/checks.yml/badge.svg)](https://github.com/PetrJ-v/rwp-remote-wp-cli/actions/workflows/checks.yml)
+
 Runs real WP-CLI on a WordPress site that you can reach only by FTP. `rwp` uploads a
 temporary PHP agent with a fresh key, sends it signed HTTPS requests, streams the
 output back, and deletes the agent when the task is done.
