@@ -98,7 +98,10 @@ With `-r`, a folder is copied **into** the target folder (default: the current f
 - `--dry-run` lists what would be copied. `put -r --dry-run` doesn't need `--write`.
 - `--exclude PAT` (repeatable) is a glob matched against the relative path and the bare name, so `node_modules`, `*.map` or `cache/*` all work. An excluded folder isn't descended into.
 - Symlinks are skipped and listed. Empty folders are created.
-- Each file's size is checked after the transfer. Failures are listed and the exit code is 1. Over sftp, the tree is listed one level per connection.
+- Each file's size is checked after the transfer. Failures are listed and the exit code is 1.
+- `--jobs N` (1 to 8, default 4) sets how many connections work at once, over `sftp` and `ftp`/`ftps`. SFTP and FTP move one file at a time per connection, and every file costs several round trips to the server however small it is, so a tree of small files is limited by latency, not bandwidth. Several connections hide that: a plugin with 5,400 small files took about 40 minutes over one connection and 5 over eight (60 ms to the server). Over sftp the tree is listed one level at a time, with each level's folders split over the same connections.
+- Some servers limit how many connections may log in at once (OpenSSH drops those beyond `MaxStartups`, 10 by default) or how many one FTP user may hold. Listings that were refused are retried. Files that did not come through are transferred again over as many connections as the server accepted. If a host still complains, use `--jobs 1`.
+- For thousands of files, a server-side archive is faster still: with `--write`, `rwp NAME -- eval` can build a zip outside the web root with PHP's `ZipArchive`, then `get` downloads it as one file (delete it afterwards).
 
 ### What stays on the server
 - **The agent** (`rwp-<random>.php` in the site folder, or in `wp-content`; see below) is deleted after every command, or at `down`. If a run is cut off (lost connection, Ctrl+C, the laptop sleeps), it can stay behind. It is inert then: once it expires (15 min by default) it answers every request with 404 and deletes itself on the first hit. `cleanup` also finds such leftovers in the site folder and in `wp-content` and deletes them (over `sftp`, `ftp`/`ftps` and `local`; with `manual`, check the folder yourself).
