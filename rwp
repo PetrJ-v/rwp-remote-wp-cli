@@ -21,8 +21,8 @@ signed HTTPS agent uploaded by FTP.
                                       download one file (to a folder, a file name or stdout)
   rwp NAME put LOCAL [REMOTE] --write [--force]
                                       upload one file; REMOTE ending in / is a folder
-  rwp NAME get -r REMOTE_DIR [LOCAL_PARENT] [--dry-run] [--exclude PAT]… [--force]
-  rwp NAME put -r LOCAL_DIR [REMOTE_PARENT] --write [--dry-run] [--exclude PAT]… [--force]
+  rwp NAME get -r REMOTE_DIR [LOCAL_PARENT] [--dry-run] [--exclude PAT]… [--force] [--jobs N]
+  rwp NAME put -r LOCAL_DIR [REMOTE_PARENT] --write [--dry-run] [--exclude PAT]… [--force] [--jobs N]
                                       copy a folder INTO the parent folder (default: here /
                                       the site's folder). Same-size files are skipped, so a
                                       rerun resumes; other existing files need --force.
@@ -553,9 +553,10 @@ def _local_walk(base, excludes=()):
     return files, dirs, links
 
 
-def _remote_walk(site, root, excludes=()):
+def _remote_walk(site, root, excludes=(), jobs=1):
     """Like _local_walk, for a remote folder. Returns None if it doesn't exist.
-    SFTP lists one tree level per session, so a deep tree costs one login per level."""
+    SFTP lists one tree level per round: the folders of a level are split over up to
+    `jobs` sessions at once, so a deep tree costs a few logins per level."""
     t = site["transport"]
     if t == "local":
         base = Path(site["local_dir"]) / root
@@ -604,20 +605,28 @@ def _remote_walk(site, root, excludes=()):
                         raise RwpError(f"{root} is a file, not a folder")
                     add(rel, entries)
             else:
-                cmds = [f"ls -lan {_sftp_q(_rjoin(root, rel) or '.')}" for rel in level]
-                _, out, err = _sftp(site, cmds, timeout=600)
-                for rel, cmd in zip(level, cmds):
-                    block = _sftp_block(out, cmd)
-                    if block is None:
-                        raise RwpError(f"SFTP listing failed: {err or 'unknown error'}")
-                    entries = [e for e in map(_parse_ls_line, block) if e]
-                    if first and not entries and ("not found" in err or "No such file" in err):
-                        return None
-                    if first and not_a_folder(entries):
-                        raise RwpError(f"{root} is a file, not a folder")
-                    add(rel, entries)
-                if err and not first:
-                    warnings.append(err)
+                def list_dirs(chunk):
+                    cmds = [f"ls -lan {_sftp_q(_rjoin(root, rel) or '.')}" for rel in chunk]
+                    for attempt in range(3):  # the server may refuse a connection when several log in at once
+                        _, out, err = _sftp(site, cmds, timeout=600)
+                        if all(_sftp_block(out, c) is not None for c in cmds):
+                            break
+                        time.sleep(1 + attempt * 2)
+                    return chunk, cmds, out, err
+                n = max(1, min(jobs, len(level)))
+                for chunk, cmds, out, err in _run_parallel([level[i::n] for i in range(n)], list_dirs):
+                    for rel, cmd in zip(chunk, cmds):
+                        block = _sftp_block(out, cmd)
+                        if block is None:
+                            raise RwpError(f"SFTP listing failed: {err or 'unknown error'}")
+                        entries = [e for e in map(_parse_ls_line, block) if e]
+                        if first and not entries and ("not found" in err or "No such file" in err):
+                            return None
+                        if first and not_a_folder(entries):
+                            raise RwpError(f"{root} is a file, not a folder")
+                        add(rel, entries)
+                    if err and not first:
+                        warnings.append(err)
             level, first = nxt, False
     finally:
         if ftp:
@@ -658,14 +667,76 @@ def _report_plan(what, todo, same, conflicts, links, sizes, force, dry):
     return total
 
 
-def _get_tree(site, remote, target, force, dry, excludes):
+# Parallel transfers. SFTP and FTP handle one file at a time per connection, and each file
+# costs several round trips (open, stat, read, close) however small it is, so a tree of
+# small files is limited by latency, not bandwidth. Several connections at once hide that.
+DEFAULT_JOBS = 4
+# OpenSSH drops new connections beyond MaxStartups (10 by default) while they log in, and
+# FTP servers often cap connections per user, so stay well below that. Connections the
+# server refuses anyway are covered: listings are retried and missed files are fetched
+# again over one connection.
+MAX_JOBS = 8
+PER_FILE_COST = 256 * 1024  # bytes a file "weighs" on top of its size, for the round trips it needs
+
+
+def _split_jobs(todo, sizes, jobs):
+    """Splits files into at most `jobs` groups of similar cost (largest first, each to the
+    lightest group), so a few big files and many small ones spread evenly."""
+    jobs = max(1, min(jobs, len(todo)))
+    groups, load = [[] for _ in range(jobs)], [0] * jobs
+    for r in sorted(todo, key=lambda r: sizes.get(r) or 0, reverse=True):
+        i = load.index(min(load))
+        groups[i].append(r)
+        load[i] += (sizes.get(r) or 0) + PER_FILE_COST
+    return [g for g in groups if g]
+
+
+def _run_parallel(groups, work):
+    """Runs work(group) for each group, each in its own thread; returns the results in order."""
+    if len(groups) <= 1:
+        return [work(g) for g in groups]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(groups)) as ex:
+        return [f.result() for f in [ex.submit(work, g) for g in groups]]
+
+
+class _Progress:
+    """A file counter shared by the transfer threads."""
+
+    def __init__(self, total):
+        self.n, self.total, self.lock = 0, total, threading.Lock()
+
+    def tick(self, rel):
+        with self.lock:
+            self.n += 1
+            _progress(self.n, self.total, rel)
+
+
+def _sftp_batch(site, group, cmd_for, verb, prog):
+    """One sftp session that runs cmd_for(rel) for every file in the group. Returns stderr."""
+    k = [0]
+
+    def on_line(ln):
+        if ln.startswith(f"sftp> {verb} ") and k[0] < len(group):
+            k[0] += 1
+            prog.tick(group[k[0] - 1])
+    _, _, err = _sftp(site, [cmd_for(r) for r in group], timeout=None, on_line=on_line)
+    return err
+
+
+def _say_jobs(groups, verb):
+    if len(groups) > 1:
+        print(f"rwp: {verb} over {len(groups)} connections at once", file=sys.stderr)
+
+
+def _get_tree(site, remote, target, force, dry, excludes, jobs=DEFAULT_JOBS):
     base = posixpath.basename(remote.rstrip("/"))
     if base in ("", "."):
         base = site["name"]
     dest = Path(target) / base
     if dest.exists() and not dest.is_dir():
         raise RwpError(f"{dest} exists and is not a folder")
-    walk = _remote_walk(site, remote, excludes)
+    walk = _remote_walk(site, remote, excludes, jobs)
     if walk is None:
         raise RwpError(f"Not found on the server: {remote}")
     files, dirs, links = walk
@@ -684,40 +755,67 @@ def _get_tree(site, remote, target, force, dry, excludes):
     part = {r: (dest / r).with_name((dest / r).name + ".rwp-part") for r in todo}
     t = site["transport"]
     errors = {}
-    try:
-        if t == "sftp" and todo:
-            n = [0]
+    prog = _Progress(len(todo))
 
-            def on_line(ln):
-                if ln.startswith("sftp> get "):
-                    n[0] += 1
-                    _progress(n[0], len(todo), todo[n[0] - 1])
-            _, _, err = _sftp(site, [f"get {_sftp_q(_rjoin(remote, r))} {_sftp_q(part[r].as_posix())}" for r in todo],
-                              timeout=None, on_line=on_line)
-            if err:
-                errors["sftp"] = err
+    def got(r):
+        p = part[r]
+        return p.is_file() and p.stat().st_size == files[r]
+
+    def transfer(todo, jobs):
+        """Transfers the files; returns the groups they were split into (one per connection)."""
+        groups = [todo]
+        if t == "sftp" and todo:
+            groups = _split_jobs(todo, files, jobs)
+            _say_jobs(groups, "downloading")
+            errs = _run_parallel(groups, lambda g: _sftp_batch(
+                site, g, lambda r: f"get {_sftp_q(_rjoin(remote, r))} {_sftp_q(part[r].as_posix())}", "get", prog))
+            if any(errs):
+                errors["sftp"] = "\n".join(e for e in errs if e)
         elif t in ("ftp", "ftps") and todo:
-            ftp = _ftp(site)
-            try:
-                for i, r in enumerate(todo, 1):
-                    _progress(i, len(todo), r)
-                    try:
-                        with open(part[r], "wb") as fh:
-                            ftp.retrbinary(f"RETR {_rjoin(remote, r)}", fh.write)
-                    except ftplib.error_perm as e:
-                        errors[r] = str(e)
-            finally:
-                ftp.quit()
+            def ftp_get(group):
+                errs = {}
+                try:
+                    ftp = _ftp(site)
+                except (ftplib.Error, OSError) as e:  # connection refused: retried below
+                    return {r: str(e) for r in group}
+                try:
+                    for r in group:
+                        prog.tick(r)
+                        try:
+                            with open(part[r], "wb") as fh:
+                                ftp.retrbinary(f"RETR {_rjoin(remote, r)}", fh.write)
+                        except ftplib.error_perm as e:
+                            errs[r] = str(e)
+                finally:
+                    ftp.quit()
+                return errs
+            groups = _split_jobs(todo, files, jobs)
+            _say_jobs(groups, "downloading")
+            for e in _run_parallel(groups, ftp_get):
+                errors.update(e)
         elif t == "local":
             for i, r in enumerate(todo, 1):
                 _progress(i, len(todo), r)
                 shutil.copyfile(Path(site["local_dir"]) / remote / r, part[r])
+        return groups
+
+    try:
+        groups = transfer(todo, jobs)
+        missed = [r for r in todo if not got(r)]
+        if missed and len(groups) > 1 and t != "local":
+            # As many connections as the server let through (it may cap logins at once).
+            retry = max(1, sum(1 for g in groups if any(got(r) for r in g)))
+            _progress_done()
+            print(f"rwp: {len(missed)} file(s) did not come through; retrying them over {retry} connection(s)",
+                  file=sys.stderr)
+            errors.clear()
+            prog = _Progress(len(missed))
+            transfer(missed, retry)
         _progress_done()
         failed = []
         for r in todo:
-            p = part[r]
-            if p.is_file() and p.stat().st_size == files[r]:
-                os.replace(p, dest / r)
+            if got(r):
+                os.replace(part[r], dest / r)
             else:
                 failed.append(r)
     finally:
@@ -726,11 +824,11 @@ def _get_tree(site, remote, target, force, dry, excludes):
     return _finish(site, "get", "downloaded", f"{remote} → {dest}", todo, same, failed, errors, files)
 
 
-def _put_tree(site, local, remote_parent, force, dry, excludes):
+def _put_tree(site, local, remote_parent, force, dry, excludes, jobs=DEFAULT_JOBS):
     src = Path(local)
     root = _rjoin(remote_parent.rstrip("/"), src.resolve().name)
     files, dirs, links = _local_walk(src, excludes)
-    walk = _remote_walk(site, root)
+    walk = _remote_walk(site, root, jobs=jobs)
     rfiles, rdirs = (walk[0], set(walk[1])) if walk else ({}, set())
 
     todo, same, conflicts = _plan(files, rfiles.get, force)
@@ -741,50 +839,88 @@ def _put_tree(site, local, remote_parent, force, dry, excludes):
     t = site["transport"]
     errors = {}
     new_dirs = ([""] if walk is None else []) + [d for d in dirs if d not in rdirs]
-    if t == "sftp":
-        n = [0]
+    prog = _Progress(len(todo))
 
-        def on_line(ln):
-            if ln.startswith("sftp> put "):
-                n[0] += 1
-                _progress(n[0], len(todo), todo[n[0] - 1])
-        cmds = [f"-mkdir {_sftp_q(_rjoin(root, d))}" for d in new_dirs]
-        cmds += [f"put {_sftp_q((src / r).as_posix())} {_sftp_q(_rjoin(root, r))}" for r in todo]
-        if cmds:
-            _, _, err = _sftp(site, cmds, timeout=None, on_line=on_line)
-            if err:
-                errors["sftp"] = err
-    elif t in ("ftp", "ftps"):
-        ftp = _ftp(site)
-        try:
-            for d in new_dirs:
+    def transfer(todo, jobs, new_dirs):
+        """Transfers the files; returns the groups they were split into (one per connection)."""
+        groups = [todo]
+        if t == "sftp":
+            if new_dirs:  # folders first, in one session, so the parallel uploads find them
+                _, _, err = _sftp(site, [f"-mkdir {_sftp_q(_rjoin(root, d))}" for d in new_dirs], timeout=600)
+                if err:
+                    errors["sftp mkdir"] = err
+            if todo:
+                groups = _split_jobs(todo, files, jobs)
+                _say_jobs(groups, "uploading")
+                errs = _run_parallel(groups, lambda g: _sftp_batch(
+                    site, g, lambda r: f"put {_sftp_q((src / r).as_posix())} {_sftp_q(_rjoin(root, r))}", "put",
+                    prog))
+                if any(errs):
+                    errors["sftp"] = "\n".join(e for e in errs if e)
+        elif t in ("ftp", "ftps"):
+            if new_dirs:
+                ftp = _ftp(site)
                 try:
-                    ftp.mkd(_rjoin(root, d))
-                except ftplib.error_perm as e:
-                    errors[d or root] = str(e)
+                    for d in new_dirs:
+                        try:
+                            ftp.mkd(_rjoin(root, d))
+                        except ftplib.error_perm as e:
+                            errors[d or root] = str(e)
+                finally:
+                    ftp.quit()
+
+            def ftp_put(group):
+                errs = {}
+                try:
+                    ftp = _ftp(site)
+                except (ftplib.Error, OSError) as e:  # connection refused: retried below
+                    return {r: str(e) for r in group}
+                try:
+                    for r in group:
+                        prog.tick(r)
+                        try:
+                            with open(src / r, "rb") as fh:
+                                ftp.storbinary(f"STOR {_rjoin(root, r)}", fh)
+                        except ftplib.error_perm as e:
+                            errs[r] = str(e)
+                finally:
+                    ftp.quit()
+                return errs
+            if todo:
+                groups = _split_jobs(todo, files, jobs)
+                _say_jobs(groups, "uploading")
+                for e in _run_parallel(groups, ftp_put):
+                    errors.update(e)
+        elif t == "local":
+            base = Path(site["local_dir"]) / root
+            for d in new_dirs:
+                (base / d).mkdir(parents=True, exist_ok=True)
             for i, r in enumerate(todo, 1):
                 _progress(i, len(todo), r)
-                try:
-                    with open(src / r, "rb") as fh:
-                        ftp.storbinary(f"STOR {_rjoin(root, r)}", fh)
-                except ftplib.error_perm as e:
-                    errors[r] = str(e)
-        finally:
-            ftp.quit()
-    elif t == "local":
-        base = Path(site["local_dir"]) / root
-        for d in new_dirs:
-            (base / d).mkdir(parents=True, exist_ok=True)
-        for i, r in enumerate(todo, 1):
-            _progress(i, len(todo), r)
-            shutil.copyfile(src / r, base / r)
-    else:
-        raise RwpError(f"File commands don't work with the {t} transport")
-    _progress_done()
+                shutil.copyfile(src / r, base / r)
+        else:
+            raise RwpError(f"File commands don't work with the {t} transport")
+        return groups
 
-    after = _remote_walk(site, root) if todo else ({}, [], [])
-    got = after[0] if after else {}
-    failed = [r for r in todo if got.get(r) != files[r]]
+    def check():
+        after = _remote_walk(site, root, jobs=jobs) if todo else ({}, [], [])
+        sizes = after[0] if after else {}
+        return [r for r in todo if sizes.get(r) != files[r]]
+
+    groups = transfer(todo, jobs, new_dirs)
+    _progress_done()
+    failed = check()
+    if failed and len(groups) > 1 and t != "local":
+        # As many connections as the server let through (it may cap logins at once).
+        missing = set(failed)
+        retry = max(1, sum(1 for g in groups if any(r not in missing for r in g)))
+        print(f"rwp: {len(failed)} file(s) did not arrive; retrying them over {retry} connection(s)",
+              file=sys.stderr)
+        errors.clear()
+        prog = _Progress(len(failed))
+        transfer(failed, retry, [])
+        _progress_done()
+        failed = check()
     return _finish(site, "put", "uploaded", f"{src} → {root}", todo, same, failed, errors, files)
 
 
@@ -945,11 +1081,22 @@ def _human(n):
 
 def cmd_files(site, sub, argv):
     flags = {"--write", "--force", "-r", "--recursive", "--dry-run"}
-    opts, pos, excludes, i = set(), [], [], 0
+    opts, pos, excludes, jobs, i = set(), [], [], None, 0
     while i < len(argv):
         a = argv[i]
         if a in flags:
             opts.add("-r" if a == "--recursive" else a)
+        elif a in ("--jobs", "-j") or a.startswith("--jobs="):
+            if "=" in a:
+                val = a.split("=", 1)[1]
+            else:
+                i += 1
+                if i >= len(argv):
+                    raise RwpError(f"{a} needs a number")
+                val = argv[i]
+            if not val.isdigit() or not 1 <= int(val) <= MAX_JOBS:
+                raise RwpError(f"--jobs takes a number from 1 to {MAX_JOBS}")
+            jobs = int(val)
         elif a == "--exclude" or a.startswith("--exclude="):
             if a == "--exclude":
                 i += 1
@@ -969,8 +1116,9 @@ def cmd_files(site, sub, argv):
     name = site["name"]
     if sub == "ls" and (recursive or dry or excludes):
         raise RwpError("ls takes no options")
-    if not recursive and (dry or excludes):
-        raise RwpError("--dry-run and --exclude work with -r (folders)")
+    if not recursive and (dry or excludes or jobs):
+        raise RwpError("--dry-run, --exclude and --jobs work with -r (folders)")
+    jobs = jobs or DEFAULT_JOBS
 
     if sub == "ls":
         if len(pos) > 1:
@@ -982,18 +1130,19 @@ def cmd_files(site, sub, argv):
 
     if sub == "get" and recursive:
         if not 1 <= len(pos) <= 2 or (len(pos) == 2 and pos[1] == "-"):
-            raise RwpError(f"Usage: rwp {name} get -r REMOTE_FOLDER [LOCAL_PARENT] [--dry-run] [--exclude P] [--force]")
-        return _get_tree(site, pos[0], pos[1] if len(pos) == 2 else ".", force, dry, excludes)
+            raise RwpError(f"Usage: rwp {name} get -r REMOTE_FOLDER [LOCAL_PARENT] [--dry-run] [--exclude P] [--force] "
+                           "[--jobs N]")
+        return _get_tree(site, pos[0], pos[1] if len(pos) == 2 else ".", force, dry, excludes, jobs)
 
     if sub == "put" and recursive:
         if not 1 <= len(pos) <= 2:
             raise RwpError(f"Usage: rwp {name} put -r LOCAL_FOLDER [REMOTE_PARENT] --write "
-                           "[--dry-run] [--exclude P] [--force]")
+                           "[--dry-run] [--exclude P] [--force] [--jobs N]")
         if not Path(pos[0]).is_dir():
             raise RwpError(f"Not a folder: {pos[0]}")
         if not dry and "--write" not in opts:
             raise RwpError("put changes files on the server. Add --write if you mean it (or --dry-run to preview).")
-        return _put_tree(site, pos[0], pos[1] if len(pos) == 2 else "", force, dry, excludes)
+        return _put_tree(site, pos[0], pos[1] if len(pos) == 2 else "", force, dry, excludes, jobs)
 
     if sub == "get":
         if not 1 <= len(pos) <= 2:
