@@ -55,6 +55,8 @@ GitHub Actions checks every pull request: syntax of the client (Python 3.9 gramm
 ## Pull requests
 
 - Keep each pull request to one change, and say how you tested it.
+- Pull requests are squash-merged: each becomes one commit on `main`, with the PR title as its subject. Write the title as a commit subject ("Add X", "Fix Y").
+- Open pull requests against `main`.
 - Update `README.md` when you change how rwp is used, and `CLAUDE.md` when you change how it works.
 - If you change something AI agents rely on (commands, options, read-only rules), update `install/agent-guide.md` too (it is what `rwp guide` prints and what the installer gives to agents).
 
