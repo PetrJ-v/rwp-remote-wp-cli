@@ -119,7 +119,29 @@ Some hosts make the WordPress root owned by root and leave only `wp-content` wri
 - `manual` writes the agent to `~/.config/rwp/outbox/<site>/` and waits for you to upload it.
 - `local` copies the agent into a local WordPress root, for testing against Local sites. `.local`/`.test` domains get `--insecure` automatically because their certificates are self-signed.
 
-Running `rwp site add NAME` again edits the site, with the current values offered as defaults. After saving, `site add` logs in and checks that `wp-load.php` is in the chosen folder.
+### Import from FileZilla
+
+If the site is already in FileZilla, export it (Site Manager → right-click the site → Export, or File → Export) and give the file to `site add`:
+
+```
+rwp site add client-live --url https://www.example.com --filezilla ~/Desktop/client-live.xml
+```
+
+rwp takes the host, port, protocol, user name and password (or SSH key file) from the file, then finds the WordPress folder itself (see below). Only the site URL is left to type. The password goes straight into the password store. A file with several servers, such as FileZilla's own `sitemanager.xml`, asks which one to use; pick it ahead with `--filezilla-name "Server name"`. Options given on the command line win over the file.
+
+FileZilla protocols map like this: SFTP → `sftp`, FTP with explicit TLS (and "use TLS if available") → `ftps`, plain FTP → `ftp`. Implicit FTPS (port 990) is not supported. A password locked by a FileZilla master password can't be read; then rwp asks for it.
+
+### The WordPress folder
+
+You don't have to know where WordPress is on the server. When you add a new site without `--remote-dir`, rwp logs in and looks for `wp-load.php` in:
+
+- the login folder;
+- `public_html`, `www`, `htdocs`, `httpdocs`, `html`, `public`, `web` inside it;
+- `domains/*/public_html` (DirectAdmin and similar hosts).
+
+With `--filezilla`, the server's default folder from FileZilla is searched the same way, first. If WordPress is in one place, rwp uses it. If it is in several, rwp asks which one; without a terminal it stops and lists them, so pick one with `--remote-dir`. If it finds nothing, it asks for the folder as before.
+
+Running `rwp site add NAME` again edits the site, with the current values offered as defaults; it doesn't search again unless you pass `--filezilla`. After saving, `site add` logs in and checks that `wp-load.php` is in the chosen folder.
 
 ## Windows
 - Needs Python 3.9+ from python.org (it installs the `py` launcher). `install\install.ps1` writes `rwp.cmd` (cmd, PowerShell) and `rwp` (Git Bash) to `%USERPROFILE%\.local\bin` and puts that folder on the user PATH. The folder path must be readable in cmd's code page (on English Windows: Latin letters only).

@@ -6,6 +6,11 @@ signed HTTPS agent uploaded by FTP.
                                       NAME --url --transport sftp|ftps|ftp|manual|local
                                       --ftp-host --ftp-user --ftp-port --remote-dir
                                       --ssh-key --local-dir --http-user --insecure)
+  rwp site add [NAME] --filezilla FILE [--filezilla-name SERVER] [--url URL]
+                                      take host, port, protocol, user and password
+                                      from a FileZilla XML export or sitemanager.xml
+                                      A new site without --remote-dir: rwp logs in and
+                                      finds the folder with wp-load.php itself.
   rwp site list | show NAME | rm NAME
   rwp guide                           rules for AI coding agents that use rwp (Markdown)
   rwp NAME probe                      check the host: proc_open, wp on PATH, PHP CLI
@@ -200,9 +205,20 @@ def _wincred_del(account):
 
 def secret_get(account):
     if sys.platform == "darwin":
-        r = subprocess.run(["security", "find-generic-password", "-s", "rwp", "-a", account, "-w"],
-                           capture_output=True, text=True)
-        return r.stdout.rstrip("\n") if r.returncode == 0 else None
+        # -g, not -w: -w prints a password with non-ASCII bytes as bare hex, which can't be told
+        # apart from a password that looks like hex. -g writes `password: "text"` or, for
+        # such bytes, `password: 0x<HEX>  "<escaped>"` to stderr.
+        r = subprocess.run(["security", "find-generic-password", "-s", "rwp", "-a", account, "-g"],
+                           capture_output=True)
+        if r.returncode != 0:
+            return None
+        for line in r.stderr.split(b"\n"):
+            if line.startswith(b"password: 0x"):
+                return bytes.fromhex(line[12:].split(b" ", 1)[0].decode()).decode("utf-8")
+            if line.startswith(b"password:"):
+                v = line[9:].strip()
+                return v[1:-1].decode("utf-8") if v.startswith(b'"') else ""
+        return None
     if sys.platform == "win32":
         return _wincred_get(account)
     f = HOME / "secrets.json"
@@ -346,7 +362,7 @@ def _sftp_err(text):
 
 def _sftp_names(site, before=(), folder=""):
     """Runs optional commands, then lists the remote dir (or a folder in it) — all in one SFTP session."""
-    ok, out, err = _sftp(site, list(before) + ["ls -1a" + (f' "{_sftp_q(folder)}"' if folder else "")])
+    ok, out, err = _sftp(site, list(before) + ["ls -1a" + (" " + _sftp_q(folder) if folder else "")])
     lines = out.splitlines()
     marks = [i for i, ln in enumerate(lines) if ln.startswith("sftp> ls -1a")]
     if not marks:
@@ -370,6 +386,53 @@ def transport_list(site, folder=""):
     if t == "local":
         return os.listdir(Path(site["local_dir"]) / folder)
     return None
+
+
+def _list_folders(site, folders):
+    """{folder: file names, or None if it can't be listed}, over one SFTP session or FTP connection.
+    "" is the remote dir itself."""
+    if site["transport"] in ("ftp", "ftps"):
+        ftp, found = _ftp(site), {}
+        try:
+            for f in folders:
+                try:
+                    found[f] = [n.rsplit("/", 1)[-1] for n in (ftp.nlst(f) if f else ftp.nlst())]
+                except ftplib.error_perm:   # missing (some servers also say 550 for an empty folder)
+                    found[f] = None
+        finally:
+            ftp.quit()
+        return found
+    lines = {f: "ls -1a" + (" " + _sftp_q(f) if f else "") for f in folders}
+    ok, out, err = _sftp(site, list(lines.values()))
+    if _sftp_block(out, lines[folders[0]]) is None:     # sftp never got to the commands
+        raise RwpError(f"SFTP login failed: {err or 'unknown error'}")
+    found = {}
+    for f, line in lines.items():
+        block = _sftp_block(out, line)
+        # `ls -a` always shows . and .. in a folder that exists; nothing at all means it is missing.
+        found[f] = [ln.strip().rsplit("/", 1)[-1] for ln in block] if block else None
+    return found
+
+
+# Where hosts usually put the site, relative to the login folder.
+WP_ROOT_GUESSES = ("public_html", "www", "htdocs", "httpdocs", "html", "public", "web")
+
+
+def _find_wp_roots(site, first=None):
+    """Folders (relative to the login folder) that hold wp-load.php: `first` (e.g. FileZilla's
+    remote folder) and the login folder, each with its usual web roots and domains/*/public_html."""
+    bases = list(dict.fromkeys(([first.rstrip("/") or "/"] if first else []) + [""]))
+    sub = lambda base, name: posixpath.join(base, name) if base else name
+    folders = list(dict.fromkeys(f for b in bases for f in [b, *(sub(b, g) for g in WP_ROOT_GUESSES)]))
+    domain_dirs = [sub(b, "domains") for b in bases]
+    found = _list_folders(site, folders + domain_dirs)
+    hits = [f for f in folders if "wp-load.php" in (found[f] or ())]
+    more = [sub(dd, f"{d}/public_html") for dd in domain_dirs
+            for d in found[dd] or () if not d.startswith(".")]
+    if more:
+        found = _list_folders(site, more)
+        hits += [f for f in more if "wp-load.php" in (found[f] or ())]
+    return hits
 
 
 def transport_put(site, filename, content):
@@ -1421,6 +1484,129 @@ def _ask(label, default=None, required=True, choices=None, secret=False):
         print("  " + (f"choose one of: {', '.join(choices)}" if choices else "required"))
 
 
+# FileZilla <Protocol> numbers. 0 is "FTP, use TLS if the server offers it": ftps is the safe pick.
+FZ_PROTOCOLS = {0: "ftps", 1: "sftp", 4: "ftps", 6: "ftp"}
+
+
+def _fz_remote_dir(raw):
+    """FileZilla stores folders as '<type> <prefix len> [prefix] <len> <name> <len> <name>…',
+    e.g. '1 0 4 home 11 public_html' → /home/public_html."""
+    parts, i = [], 0
+
+    def num():
+        nonlocal i
+        j = raw.find(" ", i)
+        if j < 0:
+            j = len(raw)
+        n = int(raw[i:j])
+        i = j + 1
+        return n
+    try:
+        num()                   # server type (1 = Unix)
+        plen = num()
+        prefix = raw[i:i + plen]
+        i += plen + (1 if plen else 0)
+        while i < len(raw):
+            n = num()
+            parts.append(raw[i:i + n])
+            i += n + 1
+    except ValueError:
+        return ""
+    return (prefix or "") + "/" + "/".join(parts) if parts else ""
+
+
+def _filezilla_load(path, wanted, interactive):
+    """Read one server from a FileZilla XML file (a Site Manager export, sitemanager.xml
+    or recentservers.xml). Returns the values rwp can use; the password only if it is
+    stored in plain base64 (not under a FileZilla master password)."""
+    import base64
+    import xml.etree.ElementTree as ET
+    p = Path(os.path.expanduser(path))
+    try:
+        root = ET.parse(p).getroot()
+    except (OSError, ET.ParseError) as e:
+        raise RwpError(f"Cannot read FileZilla file {path}: {e}") from None
+
+    servers = []
+
+    def walk(node, folder):
+        for child in node:
+            if child.tag == "Server":
+                name = (child.findtext("Name") or child.findtext("Host") or "").strip()
+                servers.append(("/".join(folder + [name]), child))
+            elif child.tag == "Folder":
+                walk(child, folder + [(child.text or "").strip()])
+            else:
+                walk(child, folder)
+    walk(root, [])
+    if not servers:
+        raise RwpError(f"No servers found in {path}")
+
+    if wanted:
+        hits = [s for s in servers if wanted.lower() in (s[0].lower(), s[0].rsplit("/", 1)[-1].lower())]
+        if not hits:
+            raise RwpError(f"No server named '{wanted}' in {path}. Found: " + ", ".join(s[0] for s in servers))
+        label, srv = hits[0]
+    elif len(servers) == 1:
+        label, srv = servers[0]
+    elif interactive:
+        print(f"Servers in {p.name}:")
+        for n, (label, _) in enumerate(servers, 1):
+            print(f"  {n}. {label}")
+        n = _ask("Which one", choices=[str(k) for k in range(1, len(servers) + 1)])
+        label, srv = servers[int(n) - 1]
+    else:
+        raise RwpError(f"{path} has several servers; pick one with --filezilla-name. Found: "
+                       + ", ".join(s[0] for s in servers))
+
+    try:
+        proto = int(srv.findtext("Protocol") or 0)
+        logon = int(srv.findtext("Logontype") or 1)
+    except ValueError:
+        raise RwpError(f"Server '{label}' in {path} has an unreadable Protocol or Logontype") from None
+    if proto == 3:
+        raise RwpError(f"'{label}' uses implicit FTPS (usually port 990), which rwp does not support. "
+                       "Ask the host for SFTP or FTP with explicit TLS")
+    if proto not in FZ_PROTOCOLS:
+        raise RwpError(f"'{label}' uses a FileZilla protocol rwp does not support (code {proto})")
+
+    t = FZ_PROTOCOLS[proto]
+    fz = {"label": label, "transport": t,
+          "ftp_host": (srv.findtext("Host") or "").strip() or None,
+          "ftp_user": (srv.findtext("User") or "").strip() or ("anonymous" if logon == 0 else None),
+          "ftp_port": (srv.findtext("Port") or "").strip() or None,
+          "remote_dir": _fz_remote_dir((srv.findtext("RemoteDir") or "").strip()),
+          "password": None, "ssh_key": None, "note": ""}
+    if t == "sftp" and logon == 5:
+        fz["ssh_key"] = (srv.findtext("Keyfile") or "").strip() or None
+    elif logon in (1, 4):
+        pe = srv.find("Pass")
+        enc = pe.get("encoding", "") if pe is not None else ""
+        raw = (pe.text or "") if pe is not None else ""
+        if enc == "base64" and raw:
+            try:
+                fz["password"] = base64.b64decode(raw).decode("utf-8")
+            except ValueError:
+                fz["note"] = "the saved password could not be decoded"
+        elif enc == "crypt":
+            fz["note"] = "the password is locked by a FileZilla master password"
+        elif raw:
+            fz["password"] = raw
+        else:
+            fz["note"] = "no password is saved in the file"
+    if fz["password"] is not None and t == "sftp":
+        fz["ssh_key"] = ""      # explicit password login: don't ask password-or-key
+    return fz
+
+
+def _folder_label(folder):
+    return folder or "the login folder"
+
+
+def _site_slug(text):
+    return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-.") or None
+
+
 def cmd_site_add(rest, sites):
     """Every value can come from an option; anything missing is asked step by step.
     Re-running for an existing site edits it (current values become the defaults)."""
@@ -1430,12 +1616,28 @@ def cmd_site_add(rest, sites):
     name = rest[0] if rest and not rest[0].startswith("--") else None
     opts = _parse_opts(rest[1:] if name else rest, {
         "--url": 1, "--transport": 1, "--ftp-host": 1, "--ftp-user": 1, "--ftp-port": 1, "--remote-dir": 1,
-        "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0, "--agent-dir": 1})
+        "--ssh-key": 1, "--local-dir": 1, "--http-user": 1, "--insecure": 0, "--agent-dir": 1,
+        "--filezilla": 1, "--filezilla-name": 1})
     interactive = _is_terminal(sys.stdin)
     if interactive:
         print("Adding a site for rwp. Press Enter to accept the value in [brackets].\n")
 
-    name = name or _ask("Short name for this site, used in commands (e.g. client-live)")
+    # A FileZilla file fills the login details; options given on the command line win.
+    fz = {}
+    if opts.get("filezilla"):
+        fz = _filezilla_load(opts["filezilla"], opts.get("filezilla_name"), interactive)
+        for k in ("transport", "ftp_host", "ftp_user", "ftp_port", "ssh_key"):
+            if fz[k] is not None:
+                opts.setdefault(k, fz[k])
+        login = f"{opts.get('ftp_user')}@{opts.get('ftp_host')}"
+        how = ("password included" if fz["password"] is not None
+               else f"key {fz['ssh_key']}" if fz["ssh_key"] else fz["note"] or "login method not saved")
+        print(f"FileZilla '{fz['label']}': {opts['transport']} {login}, {how}.", file=sys.stderr)
+    elif "filezilla_name" in opts:
+        raise RwpError("--filezilla-name needs --filezilla FILE")
+
+    name = name or _ask("Short name for this site, used in commands (e.g. client-live)",
+                        _site_slug(fz["label"].rsplit("/", 1)[-1]) if fz else None)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
         raise RwpError("Name may contain only letters, digits, dot, dash and underscore")
     if name in ("site", "guide", "help"):
@@ -1472,13 +1674,6 @@ def cmd_site_add(rest, sites):
         port = str(opts.get("ftp_port") or _ask("Port", port_default))
         if port != ("22" if t == "sftp" else "21"):
             site["ftp_port"] = port
-        site["remote_dir"] = opts.get("remote_dir", None)
-        if site["remote_dir"] is None:
-            site["remote_dir"] = _ask("Folder with wp-config.php, as seen after login (empty = the login folder itself)",
-                                      old.get("remote_dir", ""), required=False)
-        if not site["remote_dir"]:
-            site.pop("remote_dir")
-
         account = f"{name}:ftp"
         have = secret_get(account) is not None
         login = f"{site['ftp_user']}@{site['ftp_host']}"
@@ -1501,7 +1696,7 @@ def cmd_site_add(rest, sites):
             elif key is not None:
                 method = "key" if key else "password"
             elif old.get("ssh_key") or (old and not have):
-                method = "key"
+                method, key = "key", old.get("ssh_key")
             if method == "key" and key:
                 if not Path(os.path.expanduser(key)).is_file():
                     raise RwpError(f"Key file not found: {key}")
@@ -1510,6 +1705,8 @@ def cmd_site_add(rest, sites):
         if method == "key":
             if have:
                 secret_del(account)
+        elif fz.get("password") and t == fz["transport"] and site["ftp_user"] == fz["ftp_user"]:
+            secret_set(account, fz["password"])
         else:
             what = "SFTP" if t == "sftp" else "FTP"
             label = f"{what} password for {login}"
@@ -1518,6 +1715,34 @@ def cmd_site_add(rest, sites):
             pw = _ask(label, "" if have else None, required=not have, secret=True)
             if pw:
                 secret_set(account, pw)
+
+        # The folder with WordPress. A new site (or a FileZilla import) logs in and looks
+        # for wp-load.php first; editing a site keeps its folder as the default.
+        remote_dir = opts.get("remote_dir")
+        if remote_dir is None and (not old or fz):
+            print("Looking for WordPress on the server…", end=" ", flush=True, file=sys.stderr)
+            try:
+                hits = _find_wp_roots(site, fz.get("remote_dir"))
+            except Exception as e:
+                hits = []
+                print(f"could not log in ({e}).", file=sys.stderr)
+            else:
+                print("not found." if not hits else f"found in {_folder_label(hits[0])}." if len(hits) == 1
+                      else "found in several folders.", file=sys.stderr)
+            if len(hits) == 1:
+                remote_dir = hits[0]
+            elif hits and interactive:
+                for n, f in enumerate(hits, 1):
+                    print(f"  {n}. {_folder_label(f)}")
+                remote_dir = hits[int(_ask("Which one", choices=[str(k) for k in range(1, len(hits) + 1)])) - 1]
+            elif hits:
+                raise RwpError("WordPress is in several folders: " + ", ".join(hits)
+                               + ". Pick one with --remote-dir")
+        if remote_dir is None:
+            remote_dir = _ask("Folder with wp-config.php, as seen after login (empty = the login folder itself)",
+                              fz.get("remote_dir") or old.get("remote_dir", ""), required=False)
+        if remote_dir:
+            site["remote_dir"] = remote_dir
     elif t == "local":
         d = opts.get("local_dir") or _ask("Local WordPress folder", old.get("local_dir"))
         if not (Path(d) / "wp-load.php").exists():
