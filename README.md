@@ -105,8 +105,8 @@ With `-r`, a folder is copied **into** the target folder (default: the current f
 
 ### What stays on the server
 - **The agent** (`rwp-<random>.php` in the site folder, or in `wp-content`; see below) is deleted after every command, or at `down`. If a run is cut off (lost connection, Ctrl+C, the laptop sleeps), it can stay behind. It is inert then: once it expires (15 min by default) it answers every request with 404 and deletes itself on the first hit. `cleanup` also finds such leftovers in the site folder and in `wp-content` and deletes them (over `sftp`, `ftp`/`ftps` and `local`; with `manual`, check the folder yourself).
-- **`wp-cli.phar`**, if the host's own WP-CLI was unusable. It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. Once it is 30 days old, the agent compares it with the official build's SHA-512 and downloads a new build if there is one.
-- `rwp NAME cleanup` removes all of it: the phar, every rwp temp dir owned by the site user, leftover agents and the current agent. Run it when you are done with a site.
+- **`wp-cli.phar`**, if the host's own WP-CLI was unusable. It sits in the system temp dir outside the web root, so it can't be reached from the web, and it saves a re-download every time. Once it is 30 days old, the agent compares it with the official build's SHA-512 and downloads a new build if there is one. The temp dir is shared with other users of the server, so the agent uses the cached phar only if its folder and file belong to the site user and nobody else can write to them. Otherwise it downloads a fresh, checked copy for that run and `probe` says why.
+- `rwp NAME cleanup` removes all of it: the phar, every rwp temp dir owned by the site user (never a symlink), leftover agents and the current agent. Run it when you are done with a site.
 
 `--url` is the URL of the folder that holds `wp-load.php`, and `--remote-dir` is the same folder as seen over FTP.
 

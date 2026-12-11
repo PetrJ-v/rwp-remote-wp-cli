@@ -101,10 +101,12 @@ if ($rwpAction === 'ping') {
 if ($rwpAction === 'purge') {
     // End of work on this site: remove every trace rwp left in the temp dir (the cached
     // wp-cli.phar, state dirs of earlier agents) and the agent itself. Own dirs only.
+    // The temp dir is shared with other users: skip symlinks (glob and fileowner follow
+    // them, so a link to the site's own folder would pass) and anything not ours.
     $removed = [];
-    $uid = function_exists('posix_geteuid') ? posix_geteuid() : null;
+    $uid = rwpEuid();
     foreach ((array) glob(rtrim(sys_get_temp_dir(), '/') . '/rwp-*', GLOB_ONLYDIR) as $dir) {
-        if ($dir === $rwpState || ($uid !== null && @fileowner($dir) !== $uid)) {
+        if ($dir === $rwpState || is_link($dir) || $uid === null || @fileowner($dir) !== $uid) {
             continue;
         }
         rwpRemoveDir($dir);
@@ -216,7 +218,7 @@ function rwpStateDir()
 
 function rwpRemoveDir($dir)
 {
-    if (!is_dir($dir)) {
+    if (!is_dir($dir) || is_link($dir)) {
         return;
     }
     $it = new RecursiveIteratorIterator(
@@ -227,6 +229,58 @@ function rwpRemoveDir($dir)
         $f->isDir() && !$f->isLink() ? @rmdir($f->getPathname()) : @unlink($f->getPathname());
     }
     @rmdir($dir);
+}
+
+/** Effective uid of this PHP process, or null if it can't be found. */
+function rwpEuid()
+{
+    if (function_exists('posix_geteuid')) {
+        return posix_geteuid();
+    }
+    // Without the posix extension: the owner of a file this process creates.
+    $t = @tempnam(sys_get_temp_dir(), 'rwp-uid-');
+    if ($t === false) {
+        return null;
+    }
+    $uid = @fileowner($t);
+    @unlink($t);
+    return $uid === false ? null : $uid;
+}
+
+/** A real file or folder (not a symlink) owned by $uid that nobody else can write to. */
+function rwpIsPrivate($path, $uid)
+{
+    clearstatcache(true, $path);
+    return $uid !== null && !is_link($path) && file_exists($path)
+        && @fileowner($path) === $uid && (@fileperms($path) & 0022) === 0;
+}
+
+/**
+ * Where the cached wp-cli.phar lives: [path, note]. The cache folder has a predictable
+ * name in the shared temp dir, so another user of the server could create it first and
+ * plant a phar that would then run as this site's user. It is used only if this user
+ * owns it and nobody else can write to it; otherwise this run downloads a fresh, checked
+ * copy into its own state dir (random name, removed with the agent).
+ */
+function rwpPharPath()
+{
+    $uid = rwpEuid();
+    $dir = dirname(rwpStateDir()) . '/rwp-cache-' . substr(hash('sha256', rwpUser()), 0, 8);
+    $file = $dir . '/wp-cli.phar';
+    if (!file_exists($dir) && !is_link($dir)) {
+        @mkdir($dir, 0700);
+    }
+    if (rwpIsPrivate($dir, $uid)) {
+        if ((file_exists($file) || is_link($file)) && !rwpIsPrivate($file, $uid)) {
+            @unlink($file); // our folder, but a link or a file others can write: don't trust it
+        }
+        return [$file, null];
+    }
+    $state = rwpStateDir();
+    if (!rwpIsPrivate($state, $uid)) {
+        return [null, 'no private temp folder for wp-cli.phar'];
+    }
+    return [$state . '/wp-cli.phar', "$dir is not private to this user, so the cached wp-cli.phar is not used"];
 }
 
 function rwpCanExec()
@@ -388,12 +442,15 @@ function rwpFindWp($runner, $allowDownload)
         }
     }
     if (!$phar) {
-        $phar = dirname(rwpStateDir()) . '/rwp-cache-' . substr(hash('sha256', rwpUser()), 0, 8) . '/wp-cli.phar';
-        if (!is_file($phar)) {
-            if (!$allowDownload) {
+        [$phar, $note] = rwpPharPath();
+        if ($note) {
+            $notes[] = $note;
+        }
+        if ($phar === null || !is_file($phar)) {
+            if ($phar !== null && !$allowDownload) {
                 return ['error' => 'wp-cli.phar not cached'];
             }
-            $err = rwpDownloadPhar($phar);
+            $err = $phar === null ? 'no safe place to keep wp-cli.phar' : rwpDownloadPhar($phar);
             if ($err) {
                 $notes[] = $err;
                 $real = $systemWp ? realpath($systemWp['path']) : false;
