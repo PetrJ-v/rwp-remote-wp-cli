@@ -81,6 +81,11 @@ class RwpError(Exception):
     pass
 
 
+class AgentGone(RwpError):
+    """The agent's URL answers, but not as the agent: a 404, or a redirect or web page
+    (some plugins send every 404 to the home page). It was deleted or has expired."""
+
+
 # --------------------------------------------------------------------------- storage
 
 def _is_terminal(stream):
@@ -1304,18 +1309,30 @@ def call(site, sess, action, out=None, err=None, **extra):
             skew = abs(parsedate_to_datetime(date).timestamp() - time.time())
             if skew > 240:
                 hint = f" Server clock differs from yours by {int(skew)}s, which breaks request signing."
-        raise RwpError(f"Agent answered HTTP {e.code}. It may not be at {sess['url']}, or it expired"
-                       f" or was rejected.{hint}") from None
+        cls = AgentGone if e.code in (404, 410) and not hint else RwpError
+        raise cls(f"Agent answered HTTP {e.code}. It may not be at {sess['url']}, or it expired"
+                  f" or was rejected.{hint}") from None
     except urllib.error.URLError as e:
         raise RwpError(f"Cannot reach {sess['url']}: {e.reason}") from None
 
-    code, jsons = None, []
+    code, jsons, frames = None, [], 0
     with resp:
+        if resp.geturl() != sess["url"]:
+            raise AgentGone(f"Agent not reachable at {sess['url']}: the site redirected to {resp.geturl()}."
+                            " The agent is already gone or has expired.")
         while True:
             head = resp.readline()
             if not head:
                 break
-            kind, length = head[:1], int(head[1:].strip() or 0)
+            m = re.fullmatch(rb"([OEJX])(\d*)\s*", head)
+            if not m:
+                first = head[:80].decode(errors="replace").strip()
+                if not frames:  # nothing came from the agent: this is the site's own page
+                    raise AgentGone(f"Agent not reachable at {sess['url']}: the site answered with a web page"
+                                    f" ({first!r}). The agent is already gone or has expired.")
+                raise RwpError("Unexpected response — is this URL really the agent? First bytes: " + first)
+            frames += 1
+            kind, length = m.group(1), int(m.group(2) or 0)
             data = b""
             while len(data) < length:
                 chunk = resp.read(length - len(data))
@@ -1330,12 +1347,28 @@ def call(site, sess, action, out=None, err=None, **extra):
                 jsons.append(json.loads(data))
             elif kind == b"X":
                 code = int(data or 1)
-            else:
-                raise RwpError("Unexpected response — is this URL really the agent? First bytes: "
-                               + (head + data)[:80].decode(errors="replace"))
     if code is None:
+        if not frames:
+            raise AgentGone(f"Agent not reachable at {sess['url']}: the site sent an empty answer."
+                            " The agent is already gone or has expired.")
         raise RwpError("Response ended without an exit code (the host may have killed the request).")
     return code, jsons
+
+
+def live_session(site):
+    """The saved session if its agent still answers. A saved session whose agent is gone
+    (deleted by hand, expired on the server, removed by a cut-off cleanup) is cleared,
+    and None is returned, so the caller uploads a fresh agent."""
+    sess = load_session(site["name"])
+    if not sess:
+        return None
+    try:
+        call(site, sess, "ping", out=open(os.devnull, "wb"), err=open(os.devnull, "wb"))
+        return sess
+    except AgentGone as e:
+        print(f"rwp: the saved agent {sess['file']} no longer answers ({e}); forgetting it", file=sys.stderr)
+        down(site, sess, quiet=True)
+        return None
 
 
 def up(site, write=False, ttl=DEFAULT_TTL, quiet=False):
@@ -1848,7 +1881,7 @@ def cmd_target(name, argv):
     if sub == "cleanup":
         return cleanup(site)
     if sub == "up":
-        if load_session(name):
+        if live_session(site):
             raise RwpError(f"An agent is already up. Run: rwp {name} down")
         sess, _ = up(site, write, ttl)
         _, info = call(site, sess, "probe", runner=runner)
@@ -1857,7 +1890,7 @@ def cmd_target(name, argv):
               file=sys.stderr)
         return 0
 
-    sess = load_session(name)
+    sess = live_session(site)
     oneshot = sess is None
     if sess and write and sess["mode"] != "write":
         raise RwpError(f"The running agent is read-only. Run: rwp {name} down && rwp {name} up --write")
@@ -1881,12 +1914,18 @@ def cmd_target(name, argv):
 
 def cleanup(site):
     """Finish work on a site: remove the cached wp-cli.phar and all rwp temp dirs, then the agent."""
-    sess = load_session(site["name"]) or up(site, False, 5)[0]
+    sess = live_session(site) or up(site, False, 5)[0]
+    purged = False
     try:
         code, info = call(site, sess, "purge", out=open(os.devnull, "wb"))
+        r = info[0] if info else {}
+        purged = bool(r.get("agent_deleted"))
     finally:
-        down(site, sess, quiet=True)
-    r = info[0] if info else {}
+        if purged:  # the agent deleted itself; a destroy request would only hit the site's 404 page
+            _session_path(site["name"]).unlink(missing_ok=True)
+            log(site["name"], f"down {sess['file']} (deleted itself on purge)")
+        else:
+            down(site, sess, quiet=True)
     removed = r.get("removed") or []
     log(site["name"], "cleanup removed: " + (", ".join(removed) or "nothing"))
     print("rwp: removed from the server temp dir: " + (", ".join(removed) or "nothing (already clean)"),
