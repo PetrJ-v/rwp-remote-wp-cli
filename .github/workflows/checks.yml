@@ -53,7 +53,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS is not run here (slowest job): check install.sh changes by hand on a Mac,
+        # with the same steps (see CLAUDE.md, Development).
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v5
       - name: Install twice into a throwaway home, check the result

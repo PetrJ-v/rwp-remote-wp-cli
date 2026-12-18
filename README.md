@@ -170,7 +170,7 @@ Known limits and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 ## Files
 - `rwp`: the client (Python 3.9+, standard library only).
 - `LICENSE`: MIT. `SECURITY.md`: what the agent protects against, known limits, reporting. `CONTRIBUTING.md`: rules and how to check a change.
-- `.github/workflows/checks.yml`: GitHub Actions checks (syntax, installers on macOS/Linux/Windows, the Windows end-to-end test).
+- `.github/workflows/checks.yml`: GitHub Actions checks (syntax, installers on Linux/Windows, the Windows end-to-end test).
 - `install/`: the installers (`install.sh` for macOS/Linux, `install.ps1` for Windows), `agent-guide.md` (the rules `rwp guide` prints) and `agent_section.py`, which both installers use to write those rules into the agents' instruction files. `INSTALL.md`: the steps an agent follows.
 - `rwp.cmd`: launcher for Windows (uses `py -3`, or `python` if the launcher is missing).
 - `tests/windows_transports.py`: end-to-end test of the file commands over SFTP, FTP, FTPS and `local` on Windows, against throwaway servers on 127.0.0.1. Run it with `py -3 tests\windows_transports.py`.
