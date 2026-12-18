@@ -50,7 +50,7 @@ rwp test cleanup
 
 For changes to the file commands or transports on Windows, run `tests/windows_transports.py` (see its docstring).
 
-GitHub Actions checks every pull request: syntax of the client (Python 3.9 grammar) and the agent (PHP 7.4 and 8.4), both installers on macOS, Linux and Windows, and the Windows end-to-end test.
+GitHub Actions checks every pull request: syntax of the client (Python 3.9 grammar) and the agent (PHP 7.4 and 8.4), both installers on Linux and Windows, and the Windows end-to-end test. `install.sh` is not run on macOS in CI: if you change the installer, run it on a Mac yourself (the steps are in the `install-unix` job of `.github/workflows/checks.yml`).
 
 ## Pull requests
 
